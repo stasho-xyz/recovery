@@ -1,4 +1,4 @@
-import type { AlephMessage } from "./types.js";
+import { type AlephMessage, byRecordOrder } from "./types.js";
 
 /**
  * Group deployment POST messages into amend chains keyed by deploymentId.
@@ -6,7 +6,8 @@ import type { AlephMessage } from "./types.js";
  * Algorithm:
  *   1. Index all `amend` POSTs by their `content.ref` (which points at a parent hash)
  *   2. For each `aleph-cloud-deployment` creation POST, walk forward along the
- *      newest-time amend at each step until no more children exist
+ *      newest amend at each step until no more children exist: newest by
+ *      `byRecordOrder`, so the log's order where the records carry one, else time
  *   3. The terminal node of the walk is the authoritative state for that deploymentId
  *
  * Mirrors `groupAmendChains` in `apps/backend/src/services/aleph-replay.ts`
@@ -51,7 +52,7 @@ export function groupAmendChains(
           (c.content.content as { deploymentId?: string }).deploymentId === deploymentId,
       );
       if (children.length === 0) break;
-      children.sort((a, b) => b.content.time - a.content.time);
+      children.sort((a, b) => byRecordOrder(b, a));
       const next = children[0];
       if (!next) break;
       current = next;

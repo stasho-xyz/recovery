@@ -248,7 +248,12 @@ export type StoreLookup =
    */
   | { kind: "forgotten"; unverified?: true }
   | { kind: "removed" }
-  | { kind: "absent"; reason: StoreAbsentReason };
+  | { kind: "absent"; reason: StoreAbsentReason }
+  /**
+   * Only an owner's export answers it: the STORE is not looked up, and the deployment's address
+   * is the one its signed record holds (`bundleHash` or gateway URL). A CCN never answers it.
+   */
+  | { kind: "from-record" };
 
 /**
  * Classify the 200 body of the single-message endpoint by pyaleph's

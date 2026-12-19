@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { verifyMessage } from "ethers";
+import { stashoContent } from "./stasho-record.js";
 import type { AlephMessage, RecoveryWarning } from "./types.js";
 
 export interface TrustResult {
@@ -27,14 +28,23 @@ function untrusted(hash: string, reason: string): RecoveryWarning {
 /**
  * Ported from `apps/agent/src/aleph.ts:62-80` (`boundContent`): the parsed
  * `item_content` is the only content the signature covers, via `item_hash`.
+ * A version 2 body (its first field `format`) is read by `stashoContent` as
+ * today's body of the same record would parse; a body it refuses is untrusted.
  */
 export function bindContent(m: {
   item_content?: string | undefined;
   item_hash: string;
+  type?: string;
 }): { content: Bound } | { reason: string } {
   if (typeof m.item_content !== "string") return { reason: "no inline content" };
   const digest = createHash("sha256").update(m.item_content, "utf8").digest("hex");
   if (digest !== m.item_hash) return { reason: "content hash mismatch" };
+  try {
+    const v2 = stashoContent(m.item_content, m.type);
+    if (v2 !== null) return { content: v2 };
+  } catch (error) {
+    return { reason: error instanceof Error ? error.message : String(error) };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(m.item_content);

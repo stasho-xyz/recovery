@@ -9,11 +9,11 @@ import type {
   RecoveryStats,
   RecoveryWarning,
 } from "./types.js";
-import { DEFAULT_CHANNEL } from "./types.js";
+import { DEFAULT_CHANNEL, byRecordOrder } from "./types.js";
 import { decryptBlobAsUser } from "./decrypt.js";
 import { groupAmendChains } from "./amend-chain.js";
 import { ccnStoreResolver, cidFromGatewayUrl } from "./aleph-fetch.js";
-import type { StoreResolver } from "./aleph-fetch.js";
+import type { StoreLookup, StoreResolver } from "./aleph-fetch.js";
 import { selectServing } from "./serving.js";
 import {
   malformedDeploymentReason,
@@ -95,7 +95,7 @@ function readEncryptionKey(
         m.content.key === "security" &&
         m.sender.toLowerCase() === m.content.address.toLowerCase(),
     )
-    .sort((a, b) => b.content.time - a.content.time);
+    .sort((a, b) => byRecordOrder(b, a));
   for (const m of security) {
     const key = m.content.content["encryptionKey"] as
       | { pubkey?: unknown; scheme?: unknown }
@@ -186,7 +186,7 @@ function buildProject(
 }
 
 /**
- * Pass 1: replay all `projects` aggregates in time order. A tombstone
+ * Pass 1: replay all `projects` aggregates in record order (`byRecordOrder`). A tombstone
  * (`public.deleted === true`) moves the project from `projectsById` to
  * `deletedById`; a later re-creation moves it back.
  */
@@ -203,7 +203,7 @@ function replayProjects(
   };
   const projectAggs = aggregates
     .filter((m) => m.type === "AGGREGATE" && m.content.key === "projects")
-    .sort((a, b) => a.content.time - b.content.time);
+    .sort(byRecordOrder);
 
   for (const m of projectAggs) {
     for (const [pid, raw] of Object.entries(m.content.content)) {
@@ -287,6 +287,121 @@ async function resolveForgotten(
   return { cid: null, storeStatus: "forgotten", artifactKind: null };
 }
 
+/** Where a deployment's bytes are, as one lookup of its STORE answers it. */
+interface Resolved {
+  cid: string | null;
+  storeStatus: RecoveredDeployment["storeStatus"];
+  artifactKind: RecoveredDeployment["artifactKind"];
+}
+
+/**
+ * The address the signed record itself holds (spec 2026-12-16-owner-export § 4.4): an App VM
+ * bundle's `bundleHash`, else the CID in a static site's gateway URL. No request is made.
+ */
+function fromRecord(
+  inner: DeploymentPostInner,
+  storeRef: string,
+  leafHash: string,
+  warnings: RecoveryWarning[],
+): Resolved {
+  const bundleHash = inner.public.bundleHash ?? null;
+  const cid = bundleHash ?? cidFromGatewayUrl(inner.public.url);
+  const where = `Deployment ${inner.deploymentId}`;
+  if (cid === null) {
+    warnings.push({
+      code: "STORE_ABSENT",
+      detail:
+        `${where}: STORE ${storeRef} was not looked up, and the signed record names neither a ` +
+        "bundleHash nor a gateway URL; not treated as forgotten",
+      messageHash: leafHash,
+    });
+    return { cid: null, storeStatus: "absent", artifactKind: null };
+  }
+  const from = bundleHash === null ? "its signed gateway URL" : "its signed bundleHash";
+  warnings.push({
+    code: "STORE_FROM_RECORD",
+    detail:
+      `${where}: address ${cid} taken from ${from}, not from STORE ${storeRef}; ` +
+      "whether the bytes still exist was not checked",
+    messageHash: leafHash,
+  });
+  const artifactKind = bundleHash === null ? "ipfs" : "storage";
+  return { cid, storeStatus: "from-record", artifactKind };
+}
+
+/**
+ * Resolves `storeRef` through `stores`; every outcome but `resolved` is warned, and a lookup
+ * that throws (the STORE's or the content-hash one after a FORGET) is `unreachable`.
+ */
+async function resolveStoreRef(
+  inner: DeploymentPostInner,
+  storeRef: string,
+  leafHash: string,
+  stores: StoreResolver,
+  warnings: RecoveryWarning[],
+): Promise<Resolved> {
+  try {
+    const store = await stores.lookup(storeRef);
+    return await storeOutcome(store, { inner, storeRef, leafHash, stores, warnings });
+  } catch (err) {
+    warnings.push({
+      code: "STORE_FETCH_FAILED",
+      detail:
+        `Deployment ${inner.deploymentId}: failed to fetch STORE ${storeRef}: ` +
+        (err as Error).message,
+      messageHash: leafHash,
+    });
+    return { cid: null, storeStatus: "unreachable", artifactKind: null };
+  }
+}
+
+type Lookup = {
+  inner: DeploymentPostInner;
+  storeRef: string;
+  leafHash: string;
+  stores: StoreResolver;
+  warnings: RecoveryWarning[];
+};
+
+/** What one STORE lookup's answer says about the deployment's bytes. */
+async function storeOutcome(store: StoreLookup, at: Lookup): Promise<Resolved> {
+  const { inner, storeRef, leafHash, stores, warnings } = at;
+  const where = `Deployment ${inner.deploymentId}`;
+  switch (store.kind) {
+    case "resolved":
+      return {
+        cid: store.itemHash,
+        storeStatus: "resolved",
+        artifactKind: toArtifactKind(store.itemType),
+      };
+    case "forgotten": {
+      const marker = { storeRef, unverified: store.unverified === true };
+      return resolveForgotten(inner, marker, leafHash, stores, warnings);
+    }
+    case "from-record":
+      return fromRecord(inner, storeRef, leafHash, warnings);
+    case "removed":
+      warnings.push({
+        code: "STORE_REMOVED",
+        detail:
+          `${where}: STORE ${storeRef} was ` +
+          "REMOVED by the network's garbage collection, not by a FORGET " +
+          "(bytes are gone)",
+        messageHash: leafHash,
+      });
+      return { cid: null, storeStatus: "removed", artifactKind: null };
+    case "absent":
+      warnings.push({
+        code: "STORE_ABSENT",
+        detail:
+          `${where}: STORE ${storeRef} could not ` +
+          `be resolved (${store.reason}); not treated as forgotten`,
+        messageHash: leafHash,
+      });
+      return { cid: null, storeStatus: "absent", artifactKind: null };
+  }
+}
+
 /** Resolves the artifact pointer and builds one deployment record. */
 async function buildDeployment(
   inner: DeploymentPostInner,
@@ -309,46 +424,13 @@ async function buildDeployment(
   let storeStatus: RecoveredDeployment["storeStatus"] = "no-artifact";
 
   if (storeRef !== null) {
-    try {
-      const store = await stores.lookup(storeRef);
-      if (store.kind === "resolved") {
-        resolvedCid = store.itemHash;
-        storeStatus = "resolved";
-        artifactKind = toArtifactKind(store.itemType);
-      } else if (store.kind === "forgotten") {
-        const marker = { storeRef, unverified: store.unverified === true };
-        const forgotten = await resolveForgotten(inner, marker, leafHash, stores, warnings);
-        resolvedCid = forgotten.cid;
-        storeStatus = forgotten.storeStatus;
-        artifactKind = forgotten.artifactKind;
-      } else if (store.kind === "removed") {
-        storeStatus = "removed";
-        warnings.push({
-          code: "STORE_REMOVED",
-          detail:
-            `Deployment ${inner.deploymentId}: STORE ${storeRef} was ` +
-            "REMOVED by the network's garbage collection, not by a FORGET " +
-            "(bytes are gone)",
-          messageHash: leafHash,
-        });
-      } else {
-        storeStatus = "absent";
-        warnings.push({
-          code: "STORE_ABSENT",
-          detail:
-            `Deployment ${inner.deploymentId}: STORE ${storeRef} could not ` +
-            `be resolved (${store.reason}); not treated as forgotten`,
-          messageHash: leafHash,
-        });
-      }
-    } catch (err) {
-      storeStatus = "unreachable";
-      warnings.push({
-        code: "STORE_FETCH_FAILED",
-        detail: `Deployment ${inner.deploymentId}: failed to fetch STORE ${storeRef}: ${(err as Error).message}`,
-        messageHash: leafHash,
-      });
-    }
+    ({ cid: resolvedCid, storeStatus, artifactKind } = await resolveStoreRef(
+      inner,
+      storeRef,
+      leafHash,
+      stores,
+      warnings,
+    ));
   } else if (legacyCid !== null) {
     // v3 legacy — cid was inline. No storeRef to record.
     resolvedCid = legacyCid;

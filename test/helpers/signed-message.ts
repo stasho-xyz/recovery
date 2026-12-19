@@ -30,23 +30,41 @@ export async function signedMessage(
   signer: Wallet,
   msg: { type: string; channel: string; content: object },
 ): Promise<object> {
-  const chain = "ETH";
   const item_content = JSON.stringify(msg.content);
-  const item_hash = createHash("sha256").update(item_content, "utf8").digest("hex");
-  const sender = signer.address;
-  const signature = await signer.signMessage(
-    [chain, sender, msg.type, item_hash].join("\n"),
-  );
   return {
     type: msg.type,
     channel: msg.channel,
-    chain,
-    sender,
-    signature,
-    item_hash,
+    ...(await signedFields(signer, msg.type, item_content)),
     item_content,
     content: msg.content,
   };
+}
+
+/**
+ * A signed message whose `item_content` is `body` exactly (a version 2 body, say); its listed
+ * `content` is the body parsed, as a CCN lists it.
+ */
+export async function signedBody(
+  signer: Wallet,
+  type: "AGGREGATE" | "POST",
+  body: string,
+  channel = "STASHO_CHANNEL_V1",
+): Promise<AlephMessage> {
+  return {
+    type,
+    channel,
+    ...(await signedFields(signer, type, body)),
+    item_content: body,
+    content: JSON.parse(body) as AlephMessage["content"],
+  };
+}
+
+async function signedFields(signer: Wallet, type: string, body: string) {
+  const chain = "ETH";
+  const item_hash = createHash("sha256").update(body, "utf8").digest("hex");
+  const sender = signer.address;
+  const signature = await signer.signMessage([chain, sender, type, item_hash].join("\n"));
+  return { chain, sender, signature, item_hash };
 }
 
 /**

@@ -44,6 +44,20 @@ export interface AlephMessage {
     content: Record<string, unknown>;
     time: number;
   };
+  /**
+   * The record's place in an owner's export (`--from-export` of a `stasho-owner-export/1` file):
+   * the file's order, which decides in place of `time`. Absent on every other source.
+   */
+  order?: number;
+}
+
+/**
+ * Oldest first: by `order` when both records have one (an owner's export, where the log's order
+ * decides), else by signed `content.time`.
+ */
+export function byRecordOrder(a: AlephMessage, b: AlephMessage): number {
+  if (a.order !== undefined && b.order !== undefined) return a.order - b.order;
+  return a.content.time - b.content.time;
 }
 
 export interface RecoveredProject {
@@ -70,6 +84,11 @@ export interface RecoveredProject {
   currentDeploymentSetAt: string | null;
   serving: ServingDeployment;
   deployments: RecoveredDeployment[];
+  /**
+   * Owner's export only: a record of this class that the file shows was erased whole lies after
+   * this project's newest record, and may have changed it (an erased record names no project).
+   */
+  supersededByErased?: true;
 }
 
 export interface RecoveredEnvVar {
@@ -86,6 +105,8 @@ export interface DeletedProject {
   id: string;
   deletedAt: string;
   deployments: RecoveredDeployment[];
+  /** As on `RecoveredProject`. */
+  supersededByErased?: true;
 }
 
 export interface RecoveredEncryptionKey {
@@ -134,6 +155,10 @@ export interface RecoveredDeployment {
    *   - `"no-artifact"` — the record references neither a `storeRef` nor an
    *     inline CID (e.g. a deployment that never reached a published
    *     artifact). Nothing to resolve.
+   *   - `"from-record"` — read from an owner's export: `cid` is the address the
+   *     signed record itself holds (an App VM's `bundleHash`, a static site's
+   *     gateway URL), with no request. Says nothing about whether the bytes
+   *     still exist.
    */
   storeStatus:
     | "resolved"
@@ -143,7 +168,8 @@ export interface RecoveredDeployment {
     | "absent"
     | "unreachable"
     | "legacy-inline"
-    | "no-artifact";
+    | "no-artifact"
+    | "from-record";
   url: string | null;
   commit: string | null;
   commitMessage: string | null;
@@ -154,6 +180,8 @@ export interface RecoveredDeployment {
   finishedAt: string | null;
   runId: number | null;
   runAttempt: number | null;
+  /** As on `RecoveredProject`, for a record of the deployment's chain erased whole. */
+  supersededByErased?: true;
 }
 
 export interface RecoveryWarning {
@@ -177,6 +205,11 @@ export interface RecoveryStats {
   storeFetchFailures: number;
   deletedProjects: number;
   warnings: number;
+  /**
+   * Owner's export only: records of classes the rebuild does not read (`agent-key-event`,
+   * `vm`), counted and otherwise left out.
+   */
+  otherClassRecords?: number;
 }
 
 export interface RecoveryOutput {
@@ -190,7 +223,20 @@ export interface RecoveryOutput {
   stats: RecoveryStats;
   projects: RecoveredProject[];
   deletedProjects: DeletedProject[];
+  /**
+   * Owner's export only: each project or deployment whose newest record lost its private half to
+   * an erasure. No older state of it is shown.
+   */
+  erased?: ErasedItem[];
   warnings: RecoveryWarning[];
+}
+
+/** A project or deployment whose newest record an erasure took the private half of. */
+export interface ErasedItem {
+  kind: "project" | "deployment";
+  id: string;
+  /** The item hash of the erased newest record. */
+  messageHash: string;
 }
 
 /**

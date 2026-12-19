@@ -4,6 +4,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { type Server, createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Wallet } from "ethers";
 import { writeFileSync } from "node:fs";
 import { PrivateKey, encrypt as eciesEncrypt } from "eciesjs";
 import { deriveEncryptionKey, encryptionPubkeyOf } from "../src/decrypt.js";
@@ -22,16 +25,26 @@ interface CliResult {
 }
 
 function runCli(args: string[]): Promise<CliResult> {
+  return runCliWith(args, "11".repeat(32));
+}
+
+function runCliWith(
+  args: string[],
+  key: string,
+  extraEnv: Record<string, string> = {},
+  input?: string,
+): Promise<CliResult> {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       "npx",
       ["tsx", "src/main.ts", ...args],
-      { cwd: packageRoot, env: { ...process.env, USER_PRIVATE_KEY: "11".repeat(32) } },
+      { cwd: packageRoot, env: { ...process.env, USER_PRIVATE_KEY: key, ...extraEnv } },
       (err, _stdout, stderr) => {
         const code = err === null ? 0 : ((err as { code?: number }).code ?? 1);
         resolve({ code, stderr });
       },
     );
+    if (input !== undefined) child.stdin?.end(input);
   });
 }
 
@@ -404,5 +417,199 @@ describe("bundle CLI", () => {
     const { from } = await setup(await sealed(Buffer.from("x"), "x"));
     const res = await bundle(from, "bad-env.tar.gz");
     expect(res.code).toBe(33);
+  }, 30_000);
+});
+
+describe("download CLI", () => {
+  let dir: string;
+  let server: Server;
+  let base = "";
+  const asked: Array<{ url: string; auth: string }> = [];
+  const fixture = readFileSync(new URL("./fixtures/owner-export/whole.ndjson", import.meta.url));
+  const ALICE_HEX = "c4".repeat(32);
+  const ALICE = new Wallet(`0x${ALICE_HEX}`).address;
+
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), "download-cli-"));
+    server = createServer((req, res) => {
+      asked.push({ url: req.url ?? "", auth: String(req.headers["x-stasho-wallet-auth"]) });
+      res.writeHead(200, { "content-type": "application/x-ndjson" });
+      res.end(fixture);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /**
+   * Every request but one to the local server goes to a proxy that refuses it: a `download`
+   * that regressed to `recover`, or that went to the default API, never reaches the network.
+   */
+  const OFF_NETWORK = {
+    NODE_USE_ENV_PROXY: "1",
+    HTTPS_PROXY: "http://127.0.0.1:9",
+    HTTP_PROXY: "http://127.0.0.1:9",
+    NO_PROXY: "127.0.0.1",
+  };
+
+  function download(args: string[], key = ALICE_HEX): Promise<CliResult> {
+    return runCliWith(["download", ...args], key, OFF_NETWORK);
+  }
+
+  it("writes a whole export at mode 0600 and exits 0", async () => {
+    const output = join(dir, "export.ndjson");
+    const res = await download(["--address", ALICE, "--output", output, "--api", base]);
+    expect(res.code).toBe(0);
+    expect(readFileSync(output)).toEqual(fixture);
+    expect(statSync(output).mode & 0o777).toBe(0o600);
+    expect(asked.at(-1)?.url).toBe("/api/owner-export");
+    expect(asked.at(-1)?.auth.startsWith(`${ALICE.toLowerCase()}.`)).toBe(true);
+  }, 30_000);
+
+  it("an --api over plain http off localhost exits 22 and writes nothing", async () => {
+    const output = join(dir, "refused.ndjson");
+    const res = await download([
+      "--address", ALICE, "--output", output, "--api", "http://api.stasho.xyz",
+    ]);
+    expect(res.code).toBe(22);
+    expect(existsSync(output)).toBe(false);
+    expect(res.stderr).toMatch(/https/);
+  }, 30_000);
+
+  it("a key that does not derive --address exits 12", async () => {
+    const res = await download(["--address", WALLET.address, "--output", join(dir, "x.ndjson")]);
+    expect(res.code).toBe(12);
+  }, 30_000);
+
+  it("an argument it does not know, --api=URL included, exits 2 before any request", async () => {
+    const before = asked.length;
+    const output = join(dir, "unknown.ndjson");
+    for (const extra of [[`--api=${base}`], ["--aleph-api", base], ["stray"]]) {
+      const res = await download(["--address", ALICE, "--output", output, ...extra]);
+      expect(res.code, extra.join(" ")).toBe(2);
+      expect(res.stderr).toContain("unknown argument");
+    }
+    expect(asked.length).toBe(before);
+    expect(existsSync(output)).toBe(false);
+  }, 60_000);
+
+  it("skips a bare --, once or repeated, before or between its flags", async () => {
+    const output = join(dir, "dashes.ndjson");
+    const res = await runCliWith(
+      ["--", "download", "--", "--address", ALICE, "--", "--", "--output", output, "--api", base],
+      ALICE_HEX,
+      OFF_NETWORK,
+    );
+    expect(res.code, res.stderr).toBe(0);
+    expect(readFileSync(output)).toEqual(fixture);
+  }, 30_000);
+
+  it("without --output exits 2 and prints a usage that names download and exit 22", async () => {
+    const res = await download(["--address", ALICE]);
+    expect(res.code).toBe(2);
+    expect(res.stderr).toContain("download --address");
+    expect(res.stderr).toMatch(/\n {2}22 /);
+  }, 30_000);
+});
+
+describe("recover CLI Solana flags", () => {
+  it("a --solana-rpc over plain http off localhost exits 2", async () => {
+    const res = await runCli([
+      "--address", WALLET.address, "--output", join(tmpdir(), "never-written.json"),
+      "--aleph-api", "https://api.invalid", "--solana-rpc", "http://rpc.example",
+    ]);
+    expect(res.code).toBe(2);
+    expect(res.stderr).toMatch(/--solana-rpc/);
+  }, 30_000);
+});
+
+describe("recover CLI arguments", () => {
+  let dir: string;
+  let server: Server;
+  let api = "";
+  let asked = 0;
+
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), "recover-args-"));
+    server = createServer((_req, res) => {
+      asked += 1;
+      res.writeHead(500).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    api = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function exportFile(): Promise<string> {
+    const file = join(dir, "export.ndjson");
+    const lines = [await projectAggregate(), await deploymentPost()].map((m) => exportLine(m));
+    writeFileSync(file, lines.map((l) => `${l}\n`).join(""));
+    return file;
+  }
+
+  it("an argument it does not know exits 2 before any request and writes nothing", async () => {
+    const file = await exportFile();
+    const output = join(dir, "unknown.json");
+    const cases = [[`--from-export=${file}`], ["--ofline"], ["stray"], ["--unknown", "x"]];
+    for (const extra of cases) {
+      const res = await runCli([
+        "recover", "--address", WALLET.address, "--output", output, "--aleph-api", api, ...extra,
+      ]);
+      expect(res.code, extra.join(" ")).toBe(2);
+      expect(res.stderr).toContain(`recover: unknown argument ${JSON.stringify(extra[0])}`);
+      expect(res.stderr).toContain("Usage:");
+    }
+    expect(asked).toBe(0);
+    expect(existsSync(output)).toBe(false);
+  }, 60_000);
+
+  it("reads every flag recover documents, in the form it documents", async () => {
+    const file = await exportFile();
+    const output = join(dir, "every-flag.json");
+    const res = await runCliWith(
+      [
+        "recover", "--address", WALLET.address, "--output", output, "--channel", CHANNEL,
+        "--aleph-api", api, "--from-export", file, "--solana-rpc", "https://rpc.invalid",
+        "--offline", "--verbose", "--stdin",
+      ],
+      "",
+      {},
+      "11".repeat(32),
+    );
+    expect(res.code, res.stderr).toBe(0);
+    expect(res.stderr.split("\n")[0]).toBe(
+      `[recover] Reading messages from the export at ${file} (channel ${CHANNEL})`,
+    );
+    const out = JSON.parse(readFileSync(output, "utf8")) as RecoveryOutput;
+    expect(out.alephApiUrl).toBe(api);
+    expect(out.projects.map((p) => p.id)).toEqual(["p1"]);
+    expect(asked).toBe(0);
+  }, 30_000);
+
+  it("skips a bare --, once or repeated, before or between its flags", async () => {
+    const file = await exportFile();
+    const output = join(dir, "dashes.json");
+    const res = await runCli([
+      "--", "recover", "--", "--", "--address", WALLET.address, "--", "--output", output,
+      "--aleph-api", api, "--", "--from-export", file, "--offline", "--",
+    ]);
+    expect(res.code, res.stderr).toBe(0);
+    const out = JSON.parse(readFileSync(output, "utf8")) as RecoveryOutput;
+    expect(out.projects.map((p) => p.id)).toEqual(["p1"]);
+    expect(asked).toBe(0);
+  }, 30_000);
+
+  it.each([["--help"], ["-h"]])("%s prints the usage and exits 0", async (flag) => {
+    const res = await runCli([flag]);
+    expect(res.code).toBe(0);
+    expect(res.stderr).toContain("Usage:");
   }, 30_000);
 });
