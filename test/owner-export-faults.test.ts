@@ -16,6 +16,7 @@ import {
   readOwnerExport,
   streamLines,
 } from "../src/owner-export.js";
+import type { RegistryKey } from "../src/log-proof.js";
 import { verifyOwnerExport } from "../src/owner-export-verify.js";
 import { FAILURE_CODES } from "../src/run.js";
 import {
@@ -42,6 +43,8 @@ import {
 
 const whole = fixture("whole.ndjson");
 const REGISTRY = REGISTRY_WALLET.address.toLowerCase();
+/** The fixture's registry key, open: what a test or drill trusts. */
+const TRUSTED: readonly RegistryKey[] = [{ address: REGISTRY, from: 0, to: null, reason: null }];
 const ALICE = new Wallet(`0x${"c4".repeat(32)}`).address;
 const STRANGER_WALLET = new Wallet(`0x${"c6".repeat(32)}`);
 const ALICE_WALLET = new Wallet(`0x${"c4".repeat(32)}`);
@@ -70,7 +73,7 @@ function retained<T>(read: () => T): { value: T; bytes: number } {
 }
 
 function verify(text: string): Verified {
-  return verifyOwnerExport(parseOwnerExport(Buffer.from(text, "utf8")), ALICE, [REGISTRY]);
+  return verifyOwnerExport(parseOwnerExport(Buffer.from(text, "utf8")), ALICE, TRUSTED);
 }
 
 function failures(result: Verified): string[] {
@@ -150,7 +153,7 @@ it("reports a file of 200,000 junk lines within a small memory delta", () => {
   const text = textOf(lines.slice(0, -1)) + junk + textOf(lines.slice(-1));
   const bytes = Buffer.from(text, "utf8");
   const { value: file, bytes: grown } = retained(() => parseOwnerExport(bytes));
-  const result = verifyOwnerExport(file, ALICE, [REGISTRY]);
+  const result = verifyOwnerExport(file, ALICE, TRUSTED);
   expect(failures(result)).toEqual(
     expect.arrayContaining(["EXPORT_LINE_REJECTED", "EXPORT_TRUNCATED"]),
   );
@@ -250,6 +253,19 @@ it.each<[string, () => Slot]>([
   expect(failures(verify(text))).toContain("LOG_KEYS_UNTRUSTED");
 });
 
+it("a key record whose item_hash is already in its owner's log is LOG_KEYS_UNTRUSTED", () => {
+  const { slots } = slotsOf(whole);
+  const again = keySlot(REGISTRY_WALLET, { role: "log", key: ourLogKey, action: "add" });
+  const firstAdd = slots[3]?.entry["msg"] as { item_hash: string };
+  expect((again.entry["msg"] as { item_hash: string }).item_hash).toBe(firstAdd.item_hash);
+  const retire = keySlot(REGISTRY_WALLET, { role: "log", key: ourLogKey, action: "retire" });
+  const text = rebuilt(whole, [...slots.slice(0, 4), retire, again, ...slots.slice(4)]);
+  const result = verify(text);
+  expect(failures(result)).toContain("LOG_KEYS_UNTRUSTED");
+  const said = result.warnings.filter((w) => w.code === "LOG_KEYS_UNTRUSTED").map((w) => w.detail);
+  expect(said.join(" ")).toContain("already in this owner's log");
+});
+
 it("reports a gap in the key records' chain (a middle key line dropped)", () => {
   const text = changed((lines) => lines.filter((l) => !(l.kind === "key" && l.pos === 2)));
   expect(failures(verify(text))).toEqual([
@@ -258,6 +274,171 @@ it("reports a gap in the key records' chain (a middle key line dropped)", () => 
     "ENTRY_UNPROVEN",
     "ERASURE_UNPROVEN",
   ]);
+});
+
+// Registry keys and their dates (spec 2026-12-19 § 5): a log cannot be started under a key
+// retired as planned, and between a key's end and its hand-over the log's chain decides.
+
+/** The fixture's genesis and key records were taken at these unix seconds. */
+const GENESIS_AT = 1_764_000_000;
+const KEYS_AT = 1_764_000_060;
+const NEXT_WALLET = new Wallet(`0x${"a3".repeat(32)}`);
+const NEXT = NEXT_WALLET.address.toLowerCase();
+const OTHER_LOG_SEED = Buffer.alloc(32, 0x5e);
+/** The fixture's delegate key, added by its key record 1. */
+const DELEGATE = "0xa64C3a7dB2a92f47Bc3c0729563D8B1F351A62A4";
+
+/**
+ * A registry key of `address` (the fixture's by default), given its dates (unix seconds); a key
+ * with an end is retired as planned unless `reason` says otherwise.
+ */
+function registryKey(
+  to: number | null,
+  address = REGISTRY,
+  from = 0,
+  reason: RegistryKey["reason"] = to === null ? null : "planned",
+): RegistryKey {
+  return { address, from, to, reason };
+}
+
+/** `slot` with its entry taken by the log `ms` milliseconds after `seconds` (unix seconds). */
+function takenAt(slot: Slot, seconds: number, ms = 0): Slot {
+  slot.entry["at"] = seconds * 1000 + ms;
+  return slot;
+}
+
+/** The fixture rebuilt with `extra` appended after its last entry, its checkpoint by `seed`. */
+function withAppended(extra: Slot[], seed?: Buffer): string {
+  return rebuilt(whole, [...slotsOf(whole).slots, ...extra], seed === undefined ? {} : { seed });
+}
+
+/** The fixture rebuilt with its genesis taken `ms` milliseconds after `seconds`. */
+function withGenesisAt(seconds: number, ms = 0): string {
+  const { slots } = slotsOf(whole);
+  takenAt(slots[0] as Slot, seconds, ms);
+  return rebuilt(whole, slots);
+}
+
+function verifyWith(text: string, registry: readonly RegistryKey[]): Verified {
+  return verifyOwnerExport(parseOwnerExport(Buffer.from(text, "utf8")), ALICE, registry);
+}
+
+/** A key record signed by `signer` (the fixture's registry key by default), taken at `seconds`. */
+function signedAt(
+  seconds: number,
+  change: Parameters<typeof keySlot>[1],
+  signer = REGISTRY_WALLET,
+) {
+  return takenAt(keySlot(signer, change), seconds);
+}
+
+const handOver = (seconds: number) =>
+  signedAt(seconds, { role: "registry", key: NEXT, action: "add" });
+const untrusted = (result: Verified) =>
+  result.warnings.filter((w) => w.code === "LOG_KEYS_UNTRUSTED").map((w) => w.detail);
+
+it("reads a log whose genesis names a retired key, dated before that key's planned end", () => {
+  const result = verifyWith(whole, [registryKey(KEYS_AT + 100)]);
+  expect(failures(result)).toEqual([]);
+  expect(result.checkpoint).not.toBeNull();
+});
+
+it.each([
+  ["a second after", GENESIS_AT - 1, 0],
+  ["a millisecond after", GENESIS_AT, 1],
+])("refuses a genesis dated %s the planned end of the key it names", (_name, to, ms) => {
+  const result = verifyWith(withGenesisAt(GENESIS_AT, ms), [registryKey(to)]);
+  expect(failures(result)).toContain("LOG_KEYS_UNTRUSTED");
+  expect(untrusted(result)[0]).toContain("genesis");
+  expect(result.checkpoint).toBeNull();
+});
+
+it("reads a genesis taken exactly at the planned end of the key it names", () => {
+  expect(failures(verifyWith(withGenesisAt(KEYS_AT), [registryKey(KEYS_AT)]))).toEqual([]);
+});
+
+it("holds genesis's own time to the planned end, not the key records' after it", () => {
+  const result = verifyWith(whole, [registryKey(GENESIS_AT + 30)]);
+  expect(failures(result)).toEqual([]);
+  expect(result.checkpoint).not.toBeNull();
+});
+
+it("reads a log begun before a take-back that ends its key as compromised before genesis", () => {
+  const compromised = registryKey(GENESIS_AT - 86_400, REGISTRY, 0, "compromised");
+  const next = signedAt(
+    KEYS_AT + 250,
+    { role: "log", key: OTHER_LOG_KEY, action: "add" },
+    NEXT_WALLET,
+  );
+  const retire = signedAt(
+    KEYS_AT + 260,
+    { role: "log", key: ourLogKey, action: "retire" },
+    NEXT_WALLET,
+  );
+  const text = withAppended([handOver(KEYS_AT + 200), next, retire], OTHER_LOG_SEED);
+  const result = verifyWith(text, [compromised, registryKey(null, NEXT, KEYS_AT + 100)]);
+  expect(failures(result)).toEqual([]);
+  expect(result.checkpoint?.logKeys).toHaveLength(1);
+});
+
+it("reads a genesis dated before the start the list gives its key: only the end is held", () => {
+  expect(failures(verifyWith(whole, [registryKey(null, REGISTRY, KEYS_AT + 100)]))).toEqual([]);
+});
+
+it.each<[string, Slot[], Buffer | undefined]>([
+  [
+    "a log key rotated after a theft's earliest time",
+    [
+      signedAt(KEYS_AT + 100, { role: "log", key: OTHER_LOG_KEY, action: "add" }),
+      signedAt(KEYS_AT + 110, { role: "log", key: ourLogKey, action: "retire" }),
+      handOver(KEYS_AT + 200),
+    ],
+    OTHER_LOG_SEED,
+  ],
+  [
+    "an emergency retire in a planned rotation",
+    [
+      signedAt(KEYS_AT + 100, { role: "delegate", key: DELEGATE, action: "retire" }),
+      handOver(KEYS_AT + 200),
+    ],
+    undefined,
+  ],
+])("counts a key record a key signed after its end and before its hand-over: %s", (_n, s, seed) => {
+  const result = verifyWith(withAppended(s, seed), [registryKey(KEYS_AT), registryKey(null, NEXT)]);
+  expect(failures(result)).toEqual([]);
+  expect(result.checkpoint?.logKeys).toHaveLength(1);
+});
+
+it.each<[string, RegistryKey[]]>([
+  ["holds the next key", [registryKey(KEYS_AT), registryKey(null, NEXT, KEYS_AT + 100)]],
+  ["does not hold the next key", [registryKey(KEYS_AT)]],
+])("counts the hand-over a key signs after its end, when the list %s", (_name, keys) => {
+  const next = signedAt(
+    KEYS_AT + 250,
+    { role: "log", key: OTHER_LOG_KEY, action: "add" },
+    NEXT_WALLET,
+  );
+  const result = verifyWith(withAppended([handOver(KEYS_AT + 200), next]), keys);
+  expect(failures(result)).toEqual([]);
+});
+
+it.each<[string, RegistryKey[]]>([
+  ["an open key", [registryKey(null)]],
+  ["a retired key", [registryKey(KEYS_AT)]],
+])("refuses what %s signs after the log holds its hand-over", (_name, keys) => {
+  const late = signedAt(KEYS_AT + 300, { role: "log", key: ourLogKey, action: "retire" });
+  const result = verifyWith(withAppended([handOver(KEYS_AT + 200), late]), keys);
+  expect(failures(result)).toEqual(["LOG_KEYS_UNTRUSTED"]);
+  expect(untrusted(result)).toHaveLength(1);
+  expect(untrusted(result)[0]).toContain("not signed by the registry key in force");
+  expect(result.checkpoint?.logKeys).toHaveLength(1);
+});
+
+it("judges a registry key the list does not hold by the log's chain alone", () => {
+  const far = KEYS_AT + 10 ** 8;
+  const next = signedAt(far, { role: "log", key: OTHER_LOG_KEY, action: "add" }, NEXT_WALLET);
+  const result = verifyWith(withAppended([handOver(KEYS_AT + 200), next]), [registryKey(null)]);
+  expect(failures(result)).toEqual([]);
 });
 
 // M1: the record rules.
@@ -331,7 +512,7 @@ it("keeps no attachment the body does not name, or whose hash is not a hash", ()
   const faults = file.problems.map((p) => p.detail).join("\n");
   expect(faults).toContain("an attachment the body does not name");
   expect(faults).toContain("an attachment's hash is not 64 lowercase hex characters");
-  expect(failures(verifyOwnerExport(file, ALICE, [REGISTRY]))).toEqual(["EXPORT_LINE_REJECTED"]);
+  expect(failures(verifyOwnerExport(file, ALICE, TRUSTED))).toEqual(["EXPORT_LINE_REJECTED"]);
 });
 
 it("wants an erase entry of part all behind a record marked erased whole", () => {
@@ -545,7 +726,7 @@ it("reports lines of 600,000 junk attachment items each, with a small memory del
   const bytes = Buffer.from(text, "utf8");
   const { value: file, bytes: grown } = retained(() => parseOwnerExport(bytes));
   expect(file.entries.find((e) => e.pos === 5)?.attachments).toEqual([]);
-  expect(failures(verifyOwnerExport(file, ALICE, [REGISTRY]))).toContain("EXPORT_LINE_REJECTED");
+  expect(failures(verifyOwnerExport(file, ALICE, TRUSTED))).toContain("EXPORT_LINE_REJECTED");
   expect(grown).toBeLessThan(16 * 1024 * 1024);
 });
 
@@ -568,7 +749,7 @@ it("past the cap of listed faults still gives every code, and names what it left
   const junk = Array(1_500).fill({ kind: "entry", pos: 1 });
   const text = changed((lines) => [lines[0], ...junk, ...lines.slice(1)]);
   const file = parseOwnerExport(Buffer.from(text, "utf8"));
-  const result = verifyOwnerExport(file, ALICE, [REGISTRY]);
+  const result = verifyOwnerExport(file, ALICE, TRUSTED);
   expect(failures(result)).toEqual(
     expect.arrayContaining(["EXPORT_LINE_REJECTED", "LOG_KEYS_UNTRUSTED"]),
   );
@@ -669,7 +850,7 @@ it("keeps an attachment its parsed body names, even where the text escapes the h
   });
   const file = parseOwnerExport(Buffer.from(text, "utf8"));
   expect(file.entries.find((e) => e.pos === 5)?.attachments).toHaveLength(1);
-  const result = verifyOwnerExport(file, ALICE, [REGISTRY]);
+  const result = verifyOwnerExport(file, ALICE, TRUSTED);
   expect(failures(result)).toEqual([]);
   expect(result.records.find((r) => r.message.item_hash === hashAt5(text))?.attachments.size).toBe(
     1,

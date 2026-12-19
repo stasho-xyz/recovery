@@ -1,16 +1,19 @@
 import { createHash } from "node:crypto";
 import { ExportReadError } from "./export-source.js";
-import { REGISTRY_ADDRESSES, leafHash, verifyInclusion } from "./log-proof.js";
+import type { LogCheck } from "./log-check.js";
+import { REGISTRY_KEYS, type RegistryKey, leafHash, verifyInclusion } from "./log-proof.js";
 import {
   type Chains,
   type Checkpoint,
+  type KeyState,
   type Note,
   type Warn,
   byPosition,
   chainStep,
   checkSigners,
-  foldKeys,
   genesisLeafOf,
+  keyStateAt,
+  logKeysOf,
   noteOf,
 } from "./owner-export-keys.js";
 import type { MsgEntry } from "./log-entry.js";
@@ -84,6 +87,8 @@ export type OwnerExportCheck = {
   records: VerifiedRecord[];
   warnings: RecoveryWarning[];
   checkpoint: Checkpoint | null;
+  /** Where the file's key chain stands at its checkpoint's size: the log check goes on from it. */
+  keys: KeyState;
   newest: Newest;
   erasedWhole: ErasedWhole[];
 };
@@ -456,11 +461,55 @@ function recency(newest: Newest): string {
   );
 }
 
+/** The check against the public log as the notice names it: its answer, and the RPC asked. */
+export type LogShown = {
+  log: LogCheck;
+  /** The origin of the Solana RPC the newest anchor was read from. */
+  rpc: string;
+};
+
+/** The one thing the checks cannot show once the check against the public log passed. */
+export const UNSHOWN_AFTER_LOG =
+  "The checks cannot show one thing: that your projects, permissions and changes to " +
+  "deployments from before the log started are all there.";
+
 /**
- * The first warning of every run that reads an owner's export: the two things its checks cannot
- * show (spec § 6), and how recent the file is (`Newest`), for the owner to judge it by.
+ * What the check against the public log showed, as the owner reads it: the origin it rests on,
+ * how many entries the log held, and what the newest anchor read on Solana was compared with, on
+ * whose answer. The form follows the check's own `anchor`: what it was given and held.
  */
-export function ownerExportLimits(newest: Newest): RecoveryWarning {
+export function logCheckedText(log: Extract<LogCheck, { result: "checked" }>, rpc: string): string {
+  const anchor =
+    log.anchor === "read"
+      ? `The newest anchor of any size that the Solana RPC at ${rpc} listed for the log keys ` +
+        "that signed this file's checkpoint was no larger than the log served. This rests on " +
+        "that RPC's answer; a key it could not be read for, and a log key that took over after " +
+        "that checkpoint, were not counted."
+      : "The newest anchor on Solana could not be read, so the tool could not check that the " +
+        `log at ${log.origin} served its newest checkpoint: this rests on that log alone.`;
+  return (
+    `Checked against the public log at ${log.origin}, which held ${log.head} entries: this ` +
+    "file holds every one of yours among them, and every deployment of yours from before the " +
+    `log started. Anything you changed after that may be missing from it. ${anchor}`
+  );
+}
+
+/**
+ * The first warning of every run that reads an owner's export. With the check against the public
+ * log checked (the caller passes it only when nothing in the run failed): what that check showed
+ * (`logCheckedText`) and the one thing the checks cannot show (spec 2026-12-19 § 4.3). Otherwise
+ * the two things its checks cannot show (spec 2026-12-16 § 6), and how recent the file is
+ * (`Newest`), for the owner to judge it by.
+ */
+export function ownerExportLimits(newest: Newest, shown: LogShown | null): RecoveryWarning {
+  if (shown?.log.result === "checked") {
+    return {
+      code: "EXPORT_COMPLETENESS_UNPROVEN",
+      detail:
+        "Read from your export file. Its checks show that each record in it is genuine. " +
+        `${logCheckedText(shown.log, shown.rpc)} ${UNSHOWN_AFTER_LOG}`,
+    };
+  }
   const held = recency(newest);
   return {
     code: "EXPORT_COMPLETENESS_UNPROVEN",
@@ -474,19 +523,20 @@ export function ownerExportLimits(newest: Newest): RecoveryWarning {
 
 /**
  * Checks 2 to 4: the keys, the checkpoint's signer, every entry's inclusion. Answers the
- * checkpoint and the lines proven under it, with their positions, none when it is not trusted.
+ * checkpoint, where the key chain stands at its size, and the lines proven under it, with their
+ * positions, none when it is not trusted.
  */
-function checkLog(file: OwnerExportFile, registry: readonly string[], warn: Warn) {
+function checkLog(file: OwnerExportFile, registry: readonly RegistryKey[], warn: Warn) {
   const note = noteOf(file.header.checkpoint, warn);
   const included = checkProofs(file, note, warn);
-  const logKeys = foldKeys(file, registry, note?.size ?? Number.MAX_SAFE_INTEGER, warn);
-  const checkpoint = checkSigners(note, logKeys, warn);
+  const keys = keyStateAt(file, registry, note?.size ?? Number.MAX_SAFE_INTEGER, warn);
+  const checkpoint = checkSigners(note, logKeysOf(keys), warn);
   if (note !== null && checkpoint === null) {
     warn("ENTRY_UNPROVEN", "no entry of the file can be proven: its checkpoint is not trusted");
   }
   const provenLines = checkpoint === null ? new Set<ProvenLine>() : included;
   const proven = new Set([...provenLines].map((line) => line.pos));
-  return { checkpoint, proven, provenLines };
+  return { checkpoint, keys, proven, provenLines };
 }
 
 /** The wallet the run recovers, held to the one the header names. */
@@ -536,7 +586,8 @@ function cappedWarnings(problems: readonly RecoveryWarning[]) {
  * Args:
  *   file: The file as read; its `problems` follow the limits notice.
  *   address: The wallet the run recovers, in any case.
- *   registry: The registry addresses trusted as the root of every key (tests and drills only).
+ *   registry: The registry keys, with their dates, trusted as the root of every key (tests and
+ *     drills only).
  *
  * Returns:
  *   `records`: every record of the owner's whose own hash and signature hold, whatever else
@@ -547,6 +598,7 @@ function cappedWarnings(problems: readonly RecoveryWarning[]) {
  *   also a `RECORD_ERASED` warning. `newest`: how recent the file is (`Newest`).
  *   `warnings`: the limits notice (`EXPORT_COMPLETENESS_UNPROVEN`) first, then one per fault.
  *   `checkpoint`: the checkpoint and the log keys in force at its size that signed it, or null.
+ *   `keys`: where the key chain stands at the checkpoint's size (`keyStateAt`).
  *
  * Throws:
  *   ExportReadError when the header names another wallet.
@@ -554,7 +606,7 @@ function cappedWarnings(problems: readonly RecoveryWarning[]) {
 export function verifyOwnerExport(
   file: OwnerExportFile,
   address: string,
-  registry: readonly string[] = REGISTRY_ADDRESSES,
+  registry: readonly RegistryKey[] = REGISTRY_KEYS,
 ): OwnerExportCheck {
   const owner = checkOwner(file, address);
   const { warnings, warn, unlisted } = cappedWarnings(file.problems);
@@ -562,7 +614,7 @@ export function verifyOwnerExport(
   if (pending !== null && pending > 0) {
     warn("EXPORT_PENDING", `${pending} of your entries lie above the checkpoint, not in the file`);
   }
-  const { checkpoint, proven, provenLines } = checkLog(file, registry, warn);
+  const { checkpoint, keys, proven, provenLines } = checkLog(file, registry, warn);
   const mine = ownersEntries(file, owner, warn);
   const logged: Logged = {
     owner,
@@ -579,6 +631,7 @@ export function verifyOwnerExport(
   const newest = newestOf(file, mine, provenLines);
   const left = unlisted();
   if (left !== null) warnings.push(left);
-  warnings.unshift(ownerExportLimits(newest));
-  return { records, warnings, checkpoint, newest, erasedWhole: logged.erasedWhole };
+  warnings.unshift(ownerExportLimits(newest, null));
+  const erasedWhole = logged.erasedWhole;
+  return { records, warnings, checkpoint, keys, newest, erasedWhole };
 }

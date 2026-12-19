@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 import { Wallet } from "ethers";
 import { expect, it } from "vitest";
 import { parseOwnerExport } from "../src/owner-export.js";
-import { verifyOwnerExport } from "../src/owner-export-verify.js";
+import type { LogCheck } from "../src/log-check.js";
+import { ownerExportLimits, verifyOwnerExport } from "../src/owner-export-verify.js";
 import { FAILURE_CODES } from "../src/run.js";
 import {
   type Line,
@@ -23,6 +24,7 @@ import {
 
 const whole = fixture("whole.ndjson");
 const REGISTRY = REGISTRY_WALLET.address.toLowerCase();
+const TRUSTED = [{ address: REGISTRY, from: 0, to: null, reason: null }];
 const ALICE_WALLET = new Wallet(`0x${"c4".repeat(32)}`);
 const ALICE = ALICE_WALLET.address;
 const STRANGER = new Wallet(`0x${"c6".repeat(32)}`).address;
@@ -42,7 +44,7 @@ function fixture(name: string): string {
 }
 
 function verify(text: string, owner = ALICE): Verified {
-  return verifyOwnerExport(parseOwnerExport(Buffer.from(text, "utf8")), owner, [REGISTRY]);
+  return verifyOwnerExport(parseOwnerExport(Buffer.from(text, "utf8")), owner, TRUSTED);
 }
 
 function failures(result: Verified): string[] {
@@ -205,4 +207,51 @@ it("gives no log time for a last entry that is not in the checkpoint's tree", ()
   );
   expect(detail).not.toContain(iso(LATER_AT));
   expect(detail).not.toContain("which the log took at");
+});
+
+/** The notice's text with the check against the log given, else today's. */
+function limitsWith(log: LogCheck | null): string {
+  return ownerExportLimits(verify(whole).newest, log === null ? null : { log, rpc: RPC_AT }).detail;
+}
+
+const CHECKED_AT = "https://log.example";
+const RPC_AT = "https://rpc.example";
+const FETCHED = { requests: 3, bytes: 1200 };
+
+function checkedLog(anchor: "read" | "none"): LogCheck {
+  const checked = { result: "checked", origin: CHECKED_AT, size: 13, head: 40, lastEntry: 12 };
+  return { ...checked, result: "checked", anchor, fetched: FETCHED };
+}
+
+it("names the log's origin and how many entries it held once the check against it passed", () => {
+  const read = limitsWith(checkedLog("read"));
+  expect(read).toBe(
+    "Read from your export file. Its checks show that each record in it is genuine. Checked " +
+      `against the public log at ${CHECKED_AT}, which held 40 entries: this file holds every ` +
+      "one of yours among them, and every deployment of yours from before the log started. " +
+      "Anything you changed after that may be missing from it. The newest anchor of any size " +
+      `that the Solana RPC at ${RPC_AT} listed for the log keys that signed this file's ` +
+      "checkpoint was no larger than the log served. This rests on that RPC's answer; a key " +
+      "it could not be read for, and a log key that took over after that checkpoint, were not " +
+      "counted. The checks cannot show one thing: that your projects, permissions and changes " +
+      "to deployments from before the log started are all there.",
+  );
+  const none = limitsWith(checkedLog("none"));
+  expect(none).toContain(
+    "The newest anchor on Solana could not be read, so the tool could not check that the log " +
+      `at ${CHECKED_AT} served its newest checkpoint: this rests on that log alone.`,
+  );
+  expect(none).not.toContain(RPC_AT);
+  expect(none).not.toContain("no larger than the log served");
+  expect(read).not.toContain("could have left out everything after any point");
+});
+
+it("keeps today's notice when the check was not made or failed", () => {
+  const today = limitsWith(null);
+  expect(today).toBe(notice(verify(whole)));
+  expect(today).toContain("could have left out everything after any point");
+  const unchecked = { result: "unchecked", reason: "the log did not answer", fetched: FETCHED };
+  expect(limitsWith(unchecked as LogCheck)).toBe(today);
+  const behind = { code: "EXPORT_BEHIND_LOG", detail: "older" };
+  expect(limitsWith({ result: "failed", warnings: [behind], fetched: FETCHED })).toBe(today);
 });

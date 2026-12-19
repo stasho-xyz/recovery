@@ -10,18 +10,37 @@ import {
 } from "./export-source.js";
 import type { ExportSet } from "./export-source.js";
 import { exportStoreResolver } from "./export-stores.js";
-import { REGISTRY_ADDRESSES } from "./log-proof.js";
+import { endpointRefusal, originOf } from "./http.js";
+import { DEFAULT_LOG, type LogCheck, checkAgainstLog } from "./log-check.js";
+import { REGISTRY_KEYS, type RegistryKey } from "./log-proof.js";
 import { orchestrate } from "./orchestrate.js";
 import type { OrchestrateResult } from "./orchestrate.js";
-import { isOwnerExport, readOwnerExport } from "./owner-export.js";
+import { type OwnerExportFile, isOwnerExport, readOwnerExport } from "./owner-export.js";
 import type { Checkpoint } from "./owner-export-keys.js";
 import { ownerExportGathered } from "./owner-export-source.js";
 import type { OwnerExportRebuild } from "./owner-export-source.js";
-import { verifyOwnerExport } from "./owner-export-verify.js";
+import {
+  type LogShown,
+  type Newest,
+  type OwnerExportCheck,
+  ownerExportLimits,
+  verifyOwnerExport,
+} from "./owner-export-verify.js";
 import { reconstruct } from "./reconstruct.js";
-import { DEFAULT_SOLANA_RPC, readAnchor } from "./solana-anchor.js";
+import { type AnchorReading, DEFAULT_SOLANA_RPC, readAnchor } from "./solana-anchor.js";
 import { writeRecoveryFile } from "./write-output.js";
 import type { MessageFetcher, RecoveryOutput, RecoveryWarning } from "./types.js";
+
+/**
+ * The failures of the check of an owner's export against the public log: the log holds something
+ * of the owner's the file lacks, or is not the file's log. `LOG_UNCHECKED` is not one.
+ */
+export const LOG_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "LOG_MISMATCH",
+  "EXPORT_ENTRY_MISSING",
+  "EXPORT_RECORD_MISSING",
+  "EXPORT_BEHIND_LOG",
+]);
 
 /** Warning codes that mean a record was lost or could not be trusted. */
 export const FAILURE_CODES: ReadonlySet<string> = new Set([
@@ -39,6 +58,7 @@ export const FAILURE_CODES: ReadonlySet<string> = new Set([
   "ERASURE_UNPROVEN",
   "EXPORT_PENDING",
   "ANCHOR_MISMATCH",
+  ...LOG_FAILURE_CODES,
 ]);
 
 export interface RecoverArgs {
@@ -54,8 +74,13 @@ export interface RecoverArgs {
   fromExport?: string;
   /** The Solana RPC check 7 of an owner's export asks; `DEFAULT_SOLANA_RPC` when absent. */
   solanaRpc?: string;
-  /** Leave check 7 of an owner's export undone: no request to Solana. */
+  /**
+   * Leave check 7 of an owner's export and its check against the public log undone: no request
+   * to Solana or to the log.
+   */
   offline?: boolean;
+  /** The public log an owner's export is checked against; `DEFAULT_LOG` when absent. */
+  log?: string;
 }
 
 export interface RunDeps {
@@ -63,11 +88,11 @@ export interface RunDeps {
   stderr: (line: string) => void;
   now: () => Date;
   /**
-   * The registry addresses an owner's export is checked against; `REGISTRY_ADDRESSES` when
-   * absent. For tests and drills only, never a flag: a flag would let a stranger's instructions
-   * swap the root of trust.
+   * The registry keys, with their dates, an owner's export is checked against; `REGISTRY_KEYS`
+   * when absent. For tests and drills only, never a flag: a flag would let a stranger's
+   * instructions swap the root of trust.
    */
-  registry?: readonly string[];
+  registry?: readonly RegistryKey[];
 }
 
 function buildFetcher(args: RecoverArgs, fetchImpl: typeof fetch): MessageFetcher {
@@ -114,6 +139,8 @@ export interface Gathered {
   storeWarnings: RecoveryWarning[];
   /** An owner's export only: what its output adds. */
   ownerExport?: OwnerExportRebuild;
+  /** An owner's export only: what its notice is chosen by once the run's warnings are known. */
+  notice?: { newest: Newest; shown: LogShown | null };
 }
 
 async function gatherLive(args: RecoverArgs, deps: RunDeps): Promise<Gathered | null> {
@@ -176,35 +203,135 @@ async function gatherExport(
   };
 }
 
+/** What the check of an owner's export needs of the run's arguments. */
+export type OwnerCheckArgs = Pick<RecoverArgs, "address" | "solanaRpc" | "offline" | "log">;
+
+/** Prints a line of the check under the command's name. */
+type Say = (line: string) => void;
+
 /**
- * Check 7 of an owner's export (`readAnchor`), as warnings: `ANCHOR_MISMATCH` (a failure) when
- * a log key anchored the checkpoint's size with another root; `ANCHOR_UNCHECKED` when the check
- * was not done; `ANCHOR_PARTLY_CHECKED` (not a failure) when the anchor was found but a key's
- * walk stopped before the end of its history, so a contrary anchor further back is not ruled
- * out; none when the anchor was found and every key was walked to the end. Each outcome is also
- * said on stderr.
+ * Check 7's reading as warnings: `ANCHOR_MISMATCH` (a failure) when a log key anchored the
+ * checkpoint's size with another root; `ANCHOR_UNCHECKED` when the check was not done;
+ * `ANCHOR_PARTLY_CHECKED` (not a failure) when the anchor was found but a key's walk stopped
+ * before the end of its history, so a contrary anchor further back is not ruled out; none when
+ * the anchor was found and every key was walked to the end. Each outcome is also said.
  */
-async function anchorWarnings(
-  checkpoint: Checkpoint | null,
-  args: RecoverArgs,
-  deps: RunDeps,
-): Promise<RecoveryWarning[]> {
-  if (checkpoint === null) return [];
-  if (args.offline === true) {
-    const detail =
-      "check 7 not done: --offline was given, so no Solana RPC was asked for the anchor of " +
-      `the checkpoint at size ${checkpoint.size}.`;
-    deps.stderr(`[recover] Solana anchor: ${detail}`);
-    return [{ code: "ANCHOR_UNCHECKED", detail }];
-  }
-  const rpcUrl = args.solanaRpc ?? DEFAULT_SOLANA_RPC;
-  const reading = await readAnchor({ ...checkpoint, rpcUrl, fetchImpl: deps.fetchImpl });
-  deps.stderr(`[recover] Solana anchor: ${reading.detail}`);
+function anchorWarnings(reading: AnchorReading, say: Say): RecoveryWarning[] {
+  say(`Solana anchor: ${reading.detail}`);
   if (reading.result === "anchored") {
     return reading.whole ? [] : [{ code: "ANCHOR_PARTLY_CHECKED", detail: reading.detail }];
   }
   const code = reading.result === "mismatch" ? "ANCHOR_MISMATCH" : "ANCHOR_UNCHECKED";
   return [{ code, detail: reading.detail }];
+}
+
+/** The check against the public log, not made, as its warning; also said. */
+function logNotMade(why: string, say: Say): RecoveryWarning {
+  const detail = `The check against the public log was not made: ${why}`;
+  say(`Public log: ${detail}`);
+  return { code: "LOG_UNCHECKED", detail };
+}
+
+/** What the check against the public log found, as warnings; also said. */
+function logWarnings(log: LogCheck, say: Say): RecoveryWarning[] {
+  if (log.result === "unchecked") {
+    const why = `${log.reason}. It found nothing wrong; what it would have shown is not known.`;
+    return [logNotMade(why, say)];
+  }
+  if (log.result === "failed") {
+    const codes = [...new Set(log.warnings.map((w) => w.code))].join(", ");
+    say(`Public log: the check against it failed (${codes}).`);
+    return log.warnings;
+  }
+  return [];
+}
+
+/** Both checks undone under `--offline`: check 7 and the one against the public log. */
+function offlineWarnings(checkpoint: Checkpoint, say: Say): RecoveryWarning[] {
+  const detail =
+    "check 7 not done: --offline was given, so no Solana RPC was asked for the anchor of " +
+    `the checkpoint at size ${checkpoint.size}.`;
+  say(`Solana anchor: ${detail}`);
+  const why = "--offline was given, so no request was sent to the log.";
+  return [{ code: "ANCHOR_UNCHECKED", detail }, logNotMade(why, say)];
+}
+
+/** What an owner's export's checks found: checks 2 to 6, then check 7 and the log's. */
+export type OwnerExportChecked = {
+  verified: OwnerExportCheck;
+  /** The warnings of check 7 and of the check against the public log, in that order. */
+  added: RecoveryWarning[];
+  /** The check against the public log and the RPC its anchor was read from; null when not made. */
+  shown: LogShown | null;
+};
+
+/** The origin of the Solana RPC as the notice names it; the URL as given when it is refused. */
+function rpcOrigin(rpcUrl: string): string {
+  return endpointRefusal(rpcUrl, { query: true }) === null ? originOf(rpcUrl) : rpcUrl;
+}
+
+/**
+ * Checks an owner's export: checks 2 to 6 (`verifyOwnerExport`), then, when its checkpoint and
+ * key chain held, check 7 (`readAnchor`) and only after it the check against the public log
+ * (`checkAgainstLog`), given the newest anchor check 7 saw: the log anchors a checkpoint before
+ * it publishes it, so an anchor read after the log would run ahead of it. With `--offline` no
+ * request is made and both are warned as not done; with an untrusted checkpoint neither is made.
+ *
+ * Args:
+ *   file: The file as read.
+ *   args: The wallet, the Solana RPC, the log, and whether to stay offline.
+ *   deps: The run's requests, registry and stderr.
+ *   tag: The command whose name prefixes each line said.
+ *
+ * Throws:
+ *   ExportReadError when the header names another wallet.
+ */
+export async function checkOwnerExport(
+  file: OwnerExportFile,
+  args: OwnerCheckArgs,
+  deps: RunDeps,
+  tag: "recover" | "download",
+): Promise<OwnerExportChecked> {
+  const verified = verifyOwnerExport(file, args.address, deps.registry ?? REGISTRY_KEYS);
+  const say: Say = (line) => deps.stderr(`[${tag}] ${line}`);
+  const { checkpoint } = verified;
+  if (checkpoint === null) {
+    const why =
+      "this file's own checkpoint could not be trusted, so the log has nothing to be held to.";
+    return { verified, added: [logNotMade(why, say)], shown: null };
+  }
+  if (args.offline === true) {
+    return { verified, added: offlineWarnings(checkpoint, say), shown: null };
+  }
+  const rpcUrl = args.solanaRpc ?? DEFAULT_SOLANA_RPC;
+  const reading = await readAnchor({ ...checkpoint, rpcUrl, fetchImpl: deps.fetchImpl });
+  const anchored = anchorWarnings(reading, say);
+  const log = await checkAgainstLog({
+    file,
+    address: args.address,
+    checkpoint: { size: checkpoint.size, root: checkpoint.root },
+    genesisStart: file.genesis?.entry.start ?? "",
+    keys: verified.keys,
+    anchor: reading.newest,
+    logUrl: args.log ?? DEFAULT_LOG,
+    fetchImpl: deps.fetchImpl,
+  });
+  const shown = { log, rpc: rpcOrigin(rpcUrl) };
+  return { verified, added: [...anchored, ...logWarnings(log, say)], shown };
+}
+
+/** What recover says of the check against the public log once it is made. */
+function sayShown(shown: LogShown, args: RecoverArgs, deps: RunDeps): void {
+  const { log } = shown;
+  if (log.result === "checked") {
+    const held = `which held ${log.head} entries`;
+    deps.stderr(`[recover] Public log: checked against the public log at ${log.origin}, ${held}.`);
+  }
+  if (args.verbose) {
+    const { requests, bytes } = log.fetched;
+    const from = `from the public log at ${args.log ?? DEFAULT_LOG}`;
+    deps.stderr(`[recover] Public log: ${requests} requests, ${bytes} bytes fetched ${from}`);
+  }
 }
 
 /** An owner's export at `path`, read, checked and gathered; null after saying why it cannot be. */
@@ -216,12 +343,14 @@ async function gatherOwnerExport(
   if (args.verbose) deps.stderr(`[recover] Reading your owner's export at ${path}`);
   try {
     const file = await readOwnerExport(path);
-    const verified = verifyOwnerExport(file, args.address, deps.registry ?? REGISTRY_ADDRESSES);
+    const { verified, added, shown } = await checkOwnerExport(file, args, deps, "recover");
+    if (shown !== null) sayShown(shown, args, deps);
     if (args.verbose) {
       deps.stderr(`[recover] Checked ${verified.records.length} records of yours in the file`);
     }
     const gathered = await ownerExportGathered(verified, args, file);
-    gathered.exportWarnings.push(...(await anchorWarnings(verified.checkpoint, args, deps)));
+    gathered.exportWarnings.push(...added);
+    gathered.notice = { newest: verified.newest, shown };
     return gathered;
   } catch (err) {
     if (!(err instanceof ExportReadError)) throw err;
@@ -331,8 +460,24 @@ function ownerExportAdds(rebuild: OwnerExportRebuild | undefined) {
 }
 
 /**
+ * An owner's export's notice once the run's warnings are known: the form that says what the
+ * check against the public log showed only when that check passed and no warning of the run is a
+ * failure; otherwise the notice `verifyOwnerExport` put first stays.
+ */
+function settleNotice(
+  warnings: RecoveryWarning[],
+  notice: { newest: Newest; shown: LogShown | null },
+) {
+  if (notice.shown?.log.result !== "checked") return;
+  if (warnings.some((w) => FAILURE_CODES.has(w.code))) return;
+  const at = warnings.findIndex((w) => w.code === "EXPORT_COMPLETENESS_UNPROVEN");
+  if (at !== -1) warnings[at] = ownerExportLimits(notice.newest, notice.shown);
+}
+
+/**
  * Fetch (or read from `--from-export`), reconstruct and write the recovery file; exit 3 when
- * anything was lost, 20 when the network API is unreachable, 21 when the export is unreadable.
+ * anything was lost or a check failed (an owner's export's against the public log included), 20
+ * when the network API is unreachable, 21 when the export is unreadable.
  */
 export async function runRecover(
   args: RecoverArgs,
@@ -371,6 +516,7 @@ export async function runRecover(
     ...marks,
     ...gathered.storeWarnings,
   ];
+  if (gathered.notice !== undefined) settleNotice(warnings, gathered.notice);
   const output: RecoveryOutput = {
     schemaVersion: 4,
     wallet: args.address,

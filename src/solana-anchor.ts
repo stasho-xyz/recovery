@@ -16,6 +16,12 @@ export const ANCHOR_PAGE = 1_000;
 export const ANCHOR_PAGES = 20;
 /** Transactions fetched per log key at most, to judge the memos of the checkpoint's size. */
 export const ANCHOR_FETCHES = 50;
+/**
+ * Transactions fetched per log key at most, newest first, to find its newest anchor of any size,
+ * beside `ANCHOR_FETCHES`: a transaction fetched for either is fetched once. Best effort: past it,
+ * or on a failed read, `newest` is null for the key and check 7's answer is unchanged.
+ */
+export const NEWEST_FETCHES = 3;
 
 /** The memo prefix of a records log anchor, version 1: `@stasho/records-log`'s `anchor.ts`. */
 export const LOG_ANCHOR_PREFIX = "stasho-log:1:";
@@ -26,11 +32,22 @@ export type LogAnchor = { size: number; root: string };
 /** What check 7 found. */
 export type AnchorCheck = "anchored" | "not-found" | "unreachable" | "mismatch";
 
+/** An anchor as the log key paid for it, with its block's time (unix seconds) when known. */
+export type NewestAnchor = { size: number; root: string; blockTime: number | null };
+
 /**
  * What check 7 found, and the sentence that says it, naming the RPC it rests on. `whole` when
  * every log key's walk reached the end of its listing, so no contrary anchor was left unseen.
+ * `newest`: the anchor of the largest size among each log key's newest anchor of any size that
+ * succeeded and that the key paid for, seen in the same walk; null when none was seen, or when a
+ * newer anchor memo of a key could not be judged.
  */
-export type AnchorReading = { result: AnchorCheck; detail: string; whole: boolean };
+export type AnchorReading = {
+  result: AnchorCheck;
+  detail: string;
+  whole: boolean;
+  newest: NewestAnchor | null;
+};
 
 /** What `checkAnchor` and `readAnchor` are given. */
 export type AnchorQuery = {
@@ -195,7 +212,7 @@ async function listPage(rpc: Rpc, address: string, before: string | null): Promi
   return rows.map(rowOf);
 }
 
-type Transaction = { err: unknown; feePayer: string; memos: string[] };
+type Transaction = { err: unknown; feePayer: string; memos: string[]; blockTime: number | null };
 
 /** The transaction `asked` as answered; throws on any shape that cannot be judged. */
 function transactionOf(result: unknown, asked: string): Transaction {
@@ -205,7 +222,14 @@ function transactionOf(result: unknown, asked: string): Transaction {
     throw new RpcError(`getTransaction ${asked} answered no meta, so its success is unknown`);
   }
   const { keys, instructions } = partsOf(result["transaction"], asked);
-  return { err: meta["err"], feePayer: feePayerOf(keys[0]), memos: memosOf(instructions) };
+  const time = result["blockTime"];
+  const blockTime = typeof time === "number" && Number.isSafeInteger(time) ? time : null;
+  return {
+    err: meta["err"],
+    feePayer: feePayerOf(keys[0]),
+    memos: memosOf(instructions),
+    blockTime,
+  };
 }
 
 /** The account keys and instructions of the transaction `asked`, held to its signature. */
@@ -240,11 +264,8 @@ function memosOf(instructions: unknown[]): string[] {
   return memos;
 }
 
-/**
- * The roots of the anchors of `size` in the transaction `signature`, when it succeeded and
- * `address` paid for it; none otherwise.
- */
-async function ownRoots(rpc: Rpc, signature: string, address: string, size: number) {
+/** The transaction `signature` as answered; null for a version the tool does not read. */
+async function fetchTransaction(rpc: Rpc, signature: string): Promise<Transaction | null> {
   const config = {
     commitment: "finalized",
     encoding: "jsonParsed",
@@ -252,25 +273,24 @@ async function ownRoots(rpc: Rpc, signature: string, address: string, size: numb
   };
   const answer = await call(rpc, "getTransaction", [signature, config]);
   if ("code" in answer) {
-    if (answer.code === UNSUPPORTED_VERSION) return [];
+    if (answer.code === UNSUPPORTED_VERSION) return null;
     throw new RpcError(`getTransaction ${signature} answered RPC error ${answer.code}`);
   }
   if (answer.result === null) {
     throw new RpcError(`the RPC lists transaction ${signature} but does not return it`);
   }
-  const tx = transactionOf(answer.result, signature);
-  if (tx.err !== null || tx.feePayer !== address) return [];
-  return rootsOf(tx.memos, size);
+  return transactionOf(answer.result, signature);
 }
 
-/** The roots of the memos that are anchors of `size`, as the log writes them. */
-function rootsOf(memos: readonly string[], size: number): string[] {
-  const roots: string[] = [];
-  for (const memo of memos) {
+/** The anchors the memos of `tx` carry, when it succeeded and `address` paid for it. */
+function ownAnchors(tx: Transaction | null, address: string): LogAnchor[] {
+  if (tx === null || tx.err !== null || tx.feePayer !== address) return [];
+  const anchors: LogAnchor[] = [];
+  for (const memo of tx.memos) {
     const anchor = parseLogAnchor(memo);
-    if (anchor !== null && anchor.size === size) roots.push(anchor.root);
+    if (anchor !== null) anchors.push(anchor);
   }
-  return roots;
+  return anchors;
 }
 
 /** One log key's walk: where it asks, what it looks for, and what it has spent and found. */
@@ -284,14 +304,18 @@ type Walk = {
   listed: number;
   /** The newest own transaction found that anchors the size with this file's root. */
   match: string | null;
+  /** Each transaction fetched, or the error its fetch threw: none is fetched twice. */
+  txs: Map<string, Transaction | null | RpcError>;
+  /** The key's newest anchor of any size, once found. */
+  newest: NewestAnchor | null;
+  /** Whether the newest anchor is still sought: not found, and no newer memo left unjudged. */
+  seeking: boolean;
+  newestFetches: number;
 };
 
 /** Why one key's walk stopped short of a contrary anchor. */
 type Stop =
-  | { kind: "end" }
-  | { kind: "pages" }
-  | { kind: "fetches" }
-  | { kind: "error"; message: string };
+  { kind: "end" } | { kind: "pages" } | { kind: "fetches" } | { kind: "error"; message: string };
 
 /** What one key's walk found; `whole` when the walk reached the end of the key's listing. */
 type KeyReading = { result: AnchorCheck; detail: string; whole: boolean };
@@ -314,8 +338,7 @@ function shortOf(walk: Walk, stop: Stop): string {
   switch (stop.kind) {
     case "pages":
       return (
-        `it listed ${walk.listed} transactions, ${ANCHOR_PAGES} pages, the most the tool ` +
-        "walks"
+        `it listed ${walk.listed} transactions, ${ANCHOR_PAGES} pages, the most the tool ` + "walks"
       );
     case "fetches":
       return (
@@ -353,8 +376,7 @@ function unfound(walk: Walk, stop: Stop): KeyReading {
   const { origin, address, anchor } = walk;
   if (stop.kind === "error") {
     const detail =
-      `the Solana RPC at ${origin} could not be read for log key ${address}: ` +
-      `${stop.message}.`;
+      `the Solana RPC at ${origin} could not be read for log key ${address}: ` + `${stop.message}.`;
     return { result: "unreachable", detail, whole: false };
   }
   if (stop.kind === "end") {
@@ -381,20 +403,65 @@ function ended(walk: Walk, stop: Stop): KeyReading {
  * with another root, `fetches` when the fetch cap stopped the page, else null. An own anchor
  * with this file's root is kept in `walk.match`, and the page goes on.
  */
-async function scanPage(
-  walk: Walk,
-  rows: readonly Row[],
-): Promise<KeyReading | "fetches" | null> {
+async function scanPage(walk: Walk, rows: readonly Row[]): Promise<KeyReading | "fetches" | null> {
   for (const row of rows) {
-    if (row.memo === null || !row.memo.includes(walk.marker)) continue;
+    if (row.memo === null) continue;
+    await seekNewest(walk, row.signature, row.memo);
+    if (!row.memo.includes(walk.marker)) continue;
     if (walk.fetches >= ANCHOR_FETCHES) return "fetches";
     walk.fetches += 1;
-    const roots = await ownRoots(walk.rpc, row.signature, walk.address, walk.anchor.size);
+    const anchors = ownAnchors(await transaction(walk, row.signature), walk.address);
+    const roots = anchors.filter((a) => a.size === walk.anchor.size).map((a) => a.root);
     const other = roots.find((root) => root !== walk.anchor.root);
     if (other !== undefined) return mismatch(walk, row.signature, other);
     if (roots.length > 0) walk.match ??= row.signature;
   }
   return null;
+}
+
+/** The transaction `signature`, fetched once for the walk: a failed fetch throws again. */
+async function transaction(walk: Walk, signature: string): Promise<Transaction | null> {
+  if (!walk.txs.has(signature)) {
+    try {
+      walk.txs.set(signature, await fetchTransaction(walk.rpc, signature));
+    } catch (err) {
+      if (!(err instanceof RpcError)) throw err;
+      walk.txs.set(signature, err);
+    }
+  }
+  const held = walk.txs.get(signature);
+  if (held instanceof RpcError) throw held;
+  return held ?? null;
+}
+
+/**
+ * Judges a listed memo that names a log anchor, of any size, while the key's newest anchor is
+ * sought: the first such transaction that succeeded and that the key paid for is its newest (the
+ * listing is newest first). A memo that cannot be judged, by a failed read or the fetch cap, ends
+ * the search with none: the newest is not known. Never changes what check 7 finds.
+ */
+async function seekNewest(walk: Walk, signature: string, memo: string): Promise<void> {
+  if (!walk.seeking || !memo.includes(LOG_ANCHOR_PREFIX)) return;
+  if (!walk.txs.has(signature)) {
+    if (walk.newestFetches >= NEWEST_FETCHES) {
+      walk.seeking = false;
+      return;
+    }
+    walk.newestFetches += 1;
+  }
+  let tx: Transaction | null;
+  try {
+    tx = await transaction(walk, signature);
+  } catch (err) {
+    if (!(err instanceof RpcError)) throw err;
+    walk.seeking = false;
+    return;
+  }
+  const [first, ...rest] = ownAnchors(tx, walk.address);
+  if (first === undefined) return;
+  const top = rest.reduce((a, b) => (b.size > a.size ? b : a), first);
+  walk.newest = { size: top.size, root: top.root, blockTime: tx?.blockTime ?? null };
+  walk.seeking = false;
 }
 
 /** One log key's transactions, newest first, to the end of its listing or a cap. */
@@ -413,16 +480,45 @@ async function walkKey(walk: Walk): Promise<KeyReading> {
   return ended(walk, { kind: "pages" });
 }
 
-async function readKey(rpc: Rpc, origin: string, key: Uint8Array, anchor: LogAnchor) {
+async function readKey(
+  rpc: Rpc,
+  origin: string,
+  key: Uint8Array,
+  anchor: LogAnchor,
+): Promise<AnchorReading> {
   const address = base58(key);
   const marker = `${LOG_ANCHOR_PREFIX}{"size":${anchor.size},`;
-  const walk: Walk = { rpc, origin, address, anchor, marker, fetches: 0, listed: 0, match: null };
+  const walk: Walk = {
+    rpc,
+    origin,
+    address,
+    anchor,
+    marker,
+    fetches: 0,
+    listed: 0,
+    match: null,
+    txs: new Map(),
+    newest: null,
+    seeking: true,
+    newestFetches: 0,
+  };
+  let reading: KeyReading;
   try {
-    return await walkKey(walk);
+    reading = await walkKey(walk);
   } catch (err) {
     if (!(err instanceof RpcError)) throw err;
-    return ended(walk, { kind: "error", message: err.message });
+    reading = ended(walk, { kind: "error", message: err.message });
   }
+  return { ...reading, newest: walk.newest };
+}
+
+/** The largest of the anchors, or null when there is none. */
+function largest(anchors: readonly (NewestAnchor | null)[]): NewestAnchor | null {
+  let top: NewestAnchor | null = null;
+  for (const anchor of anchors) {
+    if (anchor !== null && (top === null || anchor.size > top.size)) top = anchor;
+  }
+  return top;
 }
 
 /**
@@ -430,18 +526,19 @@ async function readKey(rpc: Rpc, origin: string, key: Uint8Array, anchor: LogAnc
  * `whole` only when every key's walk reached the end of its listing, and the detail naming each
  * key that was not walked to the end; else an RPC that failed, then `not-found`.
  */
-function combined(readings: readonly KeyReading[]): AnchorReading {
+function combined(readings: readonly AnchorReading[]): AnchorReading {
+  const newest = largest(readings.map((r) => r.newest));
   const short = readings.filter((r) => !r.whole && r.result !== "anchored");
   const found = readings.filter((r) => r.result === "anchored");
   if (found.length > 0) {
     const notWalked = short.map((r) => `Not walked to the end: ${r.detail}`);
     const detail = [...found.map((r) => r.detail), ...notWalked].join(" ");
-    return { result: "anchored", detail, whole: readings.every((r) => r.whole) };
+    return { result: "anchored", detail, whole: readings.every((r) => r.whole), newest };
   }
   const result = readings.some((r) => r.result === "unreachable") ? "unreachable" : "not-found";
   const said = readings.length === 0 ? "no log key signed the checkpoint." : "";
   const detail = `check 7 not done: ${said}${readings.map((r) => r.detail).join(" ")}`;
-  return { result, detail, whole: false };
+  return { result, detail, whole: false, newest };
 }
 
 /**
@@ -466,16 +563,18 @@ export async function readAnchor(a: AnchorQuery): Promise<AnchorReading> {
   const refusal = endpointRefusal(a.rpcUrl, { query: true });
   if (refusal !== null) {
     const detail = `check 7 not done: the Solana RPC URL is refused: ${refusal}.`;
-    return { result: "unreachable", detail, whole: false };
+    return { result: "unreachable", detail, whole: false, newest: null };
   }
   const rpc: Rpc = { url: a.rpcUrl, fetchImpl: a.fetchImpl, id: 0 };
   const origin = originOf(a.rpcUrl);
   const anchor = { size: a.size, root: a.root };
-  const readings: KeyReading[] = [];
+  const readings: AnchorReading[] = [];
   for (const key of a.logKeys) {
     const reading = await readKey(rpc, origin, key, anchor);
-    if (reading.result === "mismatch") return reading;
     readings.push(reading);
+    if (reading.result === "mismatch") {
+      return { ...reading, newest: largest(readings.map((r) => r.newest)) };
+    }
   }
   return combined(readings);
 }

@@ -1,5 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
 import { Wallet } from "ethers";
+import { base58, formatLogAnchor } from "../../src/solana-anchor.js";
 
 /**
  * What only the holder of the log key could make: the fixture's log rebuilt with its throwaway
@@ -18,7 +19,8 @@ export const REGISTRY_WALLET = new Wallet(`0x${"a1".repeat(32)}`);
 /** One entry of the rebuilt log: the entry as JSON, its line's kind and its other fields. */
 export type Slot = {
   entry: Record<string, unknown>;
-  kind: "genesis" | "key" | "entry";
+  /** The line it is written as; `log` is an entry only the log holds, with no line in the file. */
+  kind: "genesis" | "key" | "entry" | "log";
   extra: Record<string, unknown>;
   /** The slot an erase by position names; its position follows the slot's. */
   target?: Slot;
@@ -158,16 +160,19 @@ export function eraseSlot(target: Slot, part: "all" | "attachment"): Slot {
   return { entry, kind: "entry", extra: {}, target };
 }
 
+/** A log forged from slots: its file, its entries' bytes, its size and root. */
+export type ForgedLog = { text: string; entries: Buffer[]; size: number; root: string };
+
 /**
- * The file of `slots`, every entry renumbered and rechained (`oseq`, `oprev`), the checkpoint
- * over all of them signed with `seed`, and `exports` and `header` as given (the original's by
- * default).
+ * The log of `slots`, every entry renumbered and rechained (`oseq`, `oprev`), and its file: the
+ * checkpoint over all of them signed with `seed`, a line for each slot but those of kind `log`,
+ * and `exports` and `header` as given (the original's by default).
  */
-export function rebuilt(
+export function forgeLog(
   text: string,
   slots: readonly Slot[],
   opts: { exports?: Line[]; seed?: Buffer } = {},
-): string {
+): ForgedLog {
   const original = slotsOf(text);
   const chains = new Map<string, { oseq: number; last: string }>();
   const bytes: Buffer[] = [];
@@ -188,10 +193,8 @@ export function rebuilt(
     }
   });
   const leaves = bytes.map(leafOf);
-  const header = {
-    ...original.header,
-    checkpoint: signedNote(leaves.length, rootOf(leaves), opts.seed),
-  };
+  const root = rootOf(leaves);
+  const header = { ...original.header, checkpoint: signedNote(leaves.length, root, opts.seed) };
   const lineOf = (slot: Slot, pos: number) => ({
     kind: slot.kind,
     pos,
@@ -202,5 +205,244 @@ export function rebuilt(
   const of = (kind: Slot["kind"]) =>
     slots.flatMap((slot, pos) => (slot.kind === kind ? [lineOf(slot, pos)] : []));
   const exports = opts.exports ?? original.exports;
-  return withEnd([header, ...of("genesis"), ...of("key"), ...exports, ...of("entry")]);
+  const lines = [header, ...of("genesis"), ...of("key"), ...exports, ...of("entry")];
+  return { text: withEnd(lines), entries: bytes, size: leaves.length, root };
+}
+
+/** The file of `forgeLog`. */
+export function rebuilt(
+  text: string,
+  slots: readonly Slot[],
+  opts: { exports?: Line[]; seed?: Buffer } = {},
+): string {
+  return forgeLog(text, slots, opts).text;
+}
+
+/**
+ * A `project` entry of `owner`'s that only the log holds, cheap to make: its envelope is
+ * well-formed and signed by no one. `pad` bytes of filler in its `chain` make it larger.
+ */
+export function padSlot(owner: string, i: number, pad = 0): Slot {
+  const item_hash = sha256(Buffer.from(`pad ${i}`, "utf8")).toString("hex");
+  const chain = pad > 0 ? "x".repeat(pad) : "ETH";
+  const signature = `0x${"ab".repeat(65)}`;
+  const msg = {
+    chain,
+    sender: owner,
+    type: "POST",
+    item_hash,
+    signature,
+    scheme: "eip191-secp256k1",
+  };
+  const at = 1_764_000_070_000 + i;
+  const head = { v: 1, pos: 0, kind: "msg", at, owner, oseq: 0, oprev: "" };
+  return { entry: { ...head, msg, class: "project" }, kind: "log", extra: {} };
+}
+
+/** The entry bundle of `entries`: each behind its big-endian uint16 length. */
+export function bundleBytes(entries: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(entries.reduce((sum, entry) => sum + 2 + entry.length, 0));
+  let offset = 0;
+  for (const entry of entries) {
+    out[offset] = entry.length >> 8;
+    out[offset + 1] = entry.length & 0xff;
+    out.set(entry, offset + 2);
+    offset += 2 + entry.length;
+  }
+  return out;
+}
+
+/** Where the fake mirror answers. */
+export const MIRROR = "https://log.example/records-log";
+/**
+ * A hostile answer to one path: an HTTP status with no body, these bytes in place of the honest
+ * ones, a redirect (refused when the request says `redirect: "error"`, followed to the honest
+ * answer by default), no answer until the request's signal aborts, or a 200 whose body never
+ * sends a byte, whatever the signal.
+ */
+export type MirrorFault =
+  { status: number } | { bytes: Uint8Array<ArrayBuffer> } | "redirect" | "stall" | "stall-body";
+export type MirrorRequest = { url: string; init: RequestInit | undefined };
+
+const BUNDLE_PATH = /^tile\/entries\/((?:x[0-9]{3}\/)*[0-9]{3})(?:\.p\/([0-9]{1,3}))?$/;
+
+/** What the fake mirror serves: the log's entries, start state, checkpoint and bodies by hash. */
+export type MirroredLog = {
+  entries: readonly Uint8Array[];
+  start: Uint8Array;
+  /** The log's own signed checkpoint; a 404 when absent. */
+  head?: string;
+  bodies?: ReadonlyMap<string, string>;
+};
+
+/** The honest answer to `path`: a bundle within the log, a file of the log, else a 404. */
+function honest(log: MirroredLog, path: string) {
+  if (path === "start-state.json") return new Response(new Uint8Array(log.start));
+  if (path === "checkpoint" && log.head !== undefined) return new Response(log.head);
+  const body = path.startsWith("body/") ? log.bodies?.get(path.slice(5)) : undefined;
+  if (body !== undefined) return new Response(body);
+  const match = BUNDLE_PATH.exec(path);
+  if (match === null) return new Response("{}", { status: 404 });
+  const index = Number((match[1] ?? "").replaceAll("x", "").replaceAll("/", ""));
+  const width = match[2] === undefined ? 256 : Number(match[2]);
+  const first = index * 256;
+  if (first + width > log.entries.length) return new Response("{}", { status: 404 });
+  return new Response(bundleBytes(log.entries.slice(first, first + width)));
+}
+
+function stalled(init: RequestInit | undefined): Promise<Response> {
+  return new Promise((_, reject) => {
+    const signal = init?.signal;
+    signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+}
+
+function faulty(fault: MirrorFault, init: RequestInit | undefined, honestAnswer: () => Response) {
+  if (fault === "stall") return stalled(init);
+  if (fault === "stall-body") {
+    return new Response(new ReadableStream({ pull: () => new Promise<void>(() => undefined) }));
+  }
+  if (fault === "redirect") {
+    if (init?.redirect === "error") {
+      throw new TypeError("fetch failed", { cause: new Error("unexpected redirect") });
+    }
+    if (init?.redirect === "manual") return new Response(null, { status: 302 });
+    return honestAnswer();
+  }
+  if ("status" in fault) return new Response("{}", { status: fault.status });
+  return new Response(fault.bytes);
+}
+
+/**
+ * A mirror of `log` as `records-log-mirror.ts` serves it, at `MIRROR`: entry bundles by path,
+ * full or partial, `start-state.json`, `checkpoint` and `body/<hash>`, each answer a few
+ * milliseconds later; `faults` replace the answer to a path (relative to `MIRROR`). Records each
+ * request and the most in flight.
+ */
+export function fakeMirror(log: MirroredLog, faults: Readonly<Record<string, MirrorFault>> = {}) {
+  const requests: MirrorRequest[] = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const answer = (url: string, init: RequestInit | undefined) => {
+    if (!url.startsWith(`${MIRROR}/`)) return new Response("{}", { status: 404 });
+    const path = url.slice(MIRROR.length + 1);
+    const fault = faults[path];
+    if (fault === undefined) return honest(log, path);
+    return faulty(fault, init, () => honest(log, path));
+  };
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    requests.push({ url, init });
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      return await answer(url, init);
+    } finally {
+      inFlight -= 1;
+    }
+  }) as typeof fetch;
+  return { fetchImpl, requests, maxInFlight: () => maxInFlight };
+}
+
+/** A log the check can be run against, and the file cut from it. */
+export type CheckableLog = {
+  /** The file, cut at the checkpoint before the entries of `above`. */
+  text: string;
+  /** What the fake mirror serves: every entry, `above` included, and the log's own checkpoint. */
+  mirrored: MirroredLog;
+};
+
+/**
+ * The log of `slots`, its genesis committing to a start state that lists every deployment export
+ * line of the file under the file's owner (or `deployments` when given), the file cut from it,
+ * and the log grown by the entries of `above` as the fake mirror serves it.
+ */
+export function checkableLog(
+  text: string,
+  slots: Slot[],
+  opts: { above?: Slot[]; exports?: Line[]; deployments?: Record<string, string> } = {},
+): CheckableLog {
+  const { exports, header } = slotsOf(text);
+  const lines: Line[] = opts.exports ?? exports;
+  const deployments =
+    opts.deployments ??
+    Object.fromEntries(
+      lines
+        .filter((line) => line.class === "deployment")
+        .map((line) => [line.envelope.item_hash, header.owner]),
+    );
+  const start = Buffer.from(
+    JSON.stringify({ permissions: {}, hashes: [], lines: [], locked: [], deployments }),
+  );
+  (slots[0] as Slot).entry["start"] = sha256(start).toString("hex");
+  const file = forgeLog(text, slots, opts.exports === undefined ? {} : { exports: lines });
+  const grown = forgeLog(text, [...slots, ...(opts.above ?? [])], { exports: lines });
+  const head = signedNote(grown.size, grown.root);
+  return { text: file.text, mirrored: { entries: grown.entries, start, head } };
+}
+
+function rpcJson(value: unknown): Response {
+  return new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } });
+}
+
+/** The signature of the `n`th anchor, 64 bytes, as the RPC lists one. */
+const anchorSig = (n: number) => base58(Buffer.from([0x80, n, ...Buffer.alloc(62, 0x5a)]));
+
+/** The transaction the log key paid for, signed `signature`, its memo `memo`. */
+function anchorTx(payer: string, signature: string, memo: string) {
+  const program = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+  return {
+    blockTime: 1_765_000_000,
+    slot: 1,
+    meta: { err: null, fee: 5000 },
+    transaction: {
+      signatures: [signature],
+      message: {
+        accountKeys: [
+          { pubkey: payer, signer: true, writable: true },
+          { pubkey: program, signer: false },
+        ],
+        instructions: [{ parsed: memo, program: "spl-memo", programId: program }],
+      },
+    },
+  };
+}
+
+/**
+ * A Solana RPC that answers 20 ms late: the transactions of the key of `LOG_SEED` anchor
+ * `anchors`, newest first, each paid for by that key; with none, every request fails. Each
+ * request and answer is pushed onto `events`.
+ */
+export function fakeSolanaRpc(
+  anchors: readonly { size: number; root: string }[],
+  events: string[] = [],
+): typeof fetch {
+  const payer = base58(Buffer.from(logKeyOf(LOG_SEED), "hex"));
+  const memos = anchors.map((anchor) => formatLogAnchor(anchor));
+  return async (_input, init) => {
+    events.push("rpc:asked");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    events.push("rpc:answered");
+    if (anchors.length === 0) throw new Error("the RPC is down");
+    const body = JSON.parse(String(init?.body)) as { id: number; method: string; params: [string] };
+    const { id, method } = body;
+    if (method !== "getSignaturesForAddress") {
+      const n = memos.findIndex((_, i) => anchorSig(i) === body.params[0]);
+      return rpcJson({
+        jsonrpc: "2.0",
+        id,
+        result: anchorTx(payer, body.params[0], memos[n] ?? ""),
+      });
+    }
+    const rows = memos.map((memo, i) => ({
+      signature: anchorSig(i),
+      slot: 1,
+      err: null,
+      memo: `[${Buffer.byteLength(memo)}] ${memo}`,
+      blockTime: 1_765_000_000,
+      confirmationStatus: "finalized",
+    }));
+    return rpcJson({ jsonrpc: "2.0", id, result: rows });
+  };
 }

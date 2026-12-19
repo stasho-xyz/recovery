@@ -9,10 +9,17 @@ import type { RecoveredDeployment, RecoveredProject, RecoveryOutput } from "../s
 import { encryptForTest } from "./helpers/envelope.js";
 import {
   type Line,
+  MIRROR,
+  type MirrorFault,
   REGISTRY_WALLET,
   type Slot,
+  checkableLog,
   eraseSlot,
+  fakeMirror,
+  fakeSolanaRpc,
+  forgeLog,
   linesOf,
+  padSlot,
   rebuilt,
   signedEnvelope,
   slotsOf,
@@ -41,6 +48,8 @@ const BUNDLE_HASH = "5d0f0c8a59c2a8f1f6e3d0a4b9e7c6d5a4b3c2d1e0f9a8b7c6d5e4f3a2b
 /** A log entry's `at`, and a signed time inside the fixture's log, in seconds. */
 const AT = 1_764_000_060_000;
 const LOG_TIME = 1_764_000_100;
+/** The Solana RPC a run without `--offline` asks. */
+const RPC = "https://rpc.invalid/";
 
 const SCRATCH = mkdtempSync(join(tmpdir(), "owner-export-run-"));
 afterAll(() => {
@@ -62,8 +71,8 @@ const recorded: typeof fetch = (input) => {
 let runs = 0;
 
 /**
- * The run over `text` as ALICE's owner's export. `--offline` unless `rpc` names the Solana RPC,
- * and then it is the only request allowed; offline, the run must make none.
+ * The run over `text` as ALICE's owner's export, with the log at `MIRROR`. `--offline` unless
+ * `rpc` names the Solana RPC; offline, the run must make no request.
  */
 async function recoverFrom(text: string, address = ALICE, rpc: string | null = null) {
   runs += 1;
@@ -74,7 +83,7 @@ async function recoverFrom(text: string, address = ALICE, rpc: string | null = n
     fetchImpl: recorded,
     stderr: (line) => stderr.push(line),
     now: () => new Date("2026-12-18T12:00:00.000Z"),
-    registry: [REGISTRY_WALLET.address.toLowerCase()],
+    registry: [{ address: REGISTRY_WALLET.address.toLowerCase(), from: 0, to: null, reason: null }],
   };
   const args = {
     address,
@@ -83,6 +92,7 @@ async function recoverFrom(text: string, address = ALICE, rpc: string | null = n
     alephApi: "https://api.invalid",
     verbose: false,
     fromExport: file,
+    log: MIRROR,
     ...(rpc === null ? { offline: true } : { solanaRpc: rpc }),
   };
   const { exitCode, output } = await runRecover(args, ALICE_KEY, deps);
@@ -439,12 +449,16 @@ it("still reads a nightly-export file as before", async () => {
   expect(requested).toEqual([]);
 });
 
-it("asks only the Solana RPC without --offline: no Aleph, gateway or Stasho request", async () => {
-  const rpc = "https://rpc.invalid/";
-  const { output } = await recoverFrom(whole, ALICE, rpc);
-  expect(requested.length).toBeGreaterThan(0);
-  for (const url of requested) expect(url.startsWith(rpc)).toBe(true);
+it("without --offline the only requests are the log's and the RPC's", async () => {
+  const { output } = await recoverFrom(whole, ALICE, RPC);
+  expect(requested.some((url) => url.startsWith(RPC))).toBe(true);
+  expect(requested.some((url) => url.startsWith(`${MIRROR}/`))).toBe(true);
+  for (const url of requested) {
+    expect(url.startsWith(RPC) || url.startsWith(`${MIRROR}/`), url).toBe(true);
+  }
   expect(codes(output)).toContain("ANCHOR_UNCHECKED");
+  expect(codes(output)).toContain("LOG_UNCHECKED");
+  expect(output.complete).toBe(true);
   expect(deploymentOf(output, "dep_a1")?.storeStatus).toBe("from-record");
 });
 
@@ -595,4 +609,265 @@ it("reads a record the log repeats at its last place, and reports the repeat", a
   expect(repeats).toHaveLength(1);
   expect(repeats[0]?.detail).toMatch(/entry \d+ repeats entry \d+/);
   expect(projectOf(output, "proj_a")?.framework).toBe("repeated");
+});
+
+/** What a run asked, in order: each RPC request and answer, and each request to the log. */
+type Events = string[];
+
+type CheckedRun = {
+  /** The log the mirror serves; the file is cut from it. */
+  log: ReturnType<typeof checkableLog>;
+  faults?: Record<string, MirrorFault>;
+  /** The anchors the RPC lists, newest first; none makes every RPC request fail. */
+  anchors?: { size: number; root: string }[];
+  /** The RPC answers its first `getTransaction` with HTTP 429, as a public RPC under load. */
+  refuseFirstTransaction?: boolean;
+  offline?: boolean;
+  verbose?: boolean;
+};
+
+/** The run over a file cut from `o.log`, the log at `MIRROR`, the RPC at `RPC`. */
+async function recoverChecked(o: CheckedRun) {
+  const events: Events = [];
+  const mirror = fakeMirror(o.log.mirrored, o.faults);
+  const listed = fakeSolanaRpc(o.anchors ?? [], events);
+  let refused = o.refuseFirstTransaction !== true;
+  const rpc: typeof fetch = (input, init) => {
+    if (!refused && String(init?.body).includes('"getTransaction"')) {
+      refused = true;
+      return Promise.resolve(new Response("{}", { status: 429 }));
+    }
+    return listed(input, init);
+  };
+  const routed: typeof fetch = (input, init) => {
+    const url = String(input);
+    requested.push(url);
+    if (url.startsWith(RPC)) return rpc(input, init);
+    events.push("log:asked");
+    return mirror.fetchImpl(input, init);
+  };
+  runs += 1;
+  const file = join(SCRATCH, `checked-${runs}.ndjson`);
+  writeFileSync(file, o.log.text);
+  const stderr: string[] = [];
+  const deps: RunDeps = {
+    fetchImpl: routed,
+    stderr: (line) => stderr.push(line),
+    now: () => new Date("2026-12-18T12:00:00.000Z"),
+    registry: [{ address: REGISTRY_WALLET.address.toLowerCase(), from: 0, to: null, reason: null }],
+  };
+  const args = {
+    address: ALICE,
+    output: join(SCRATCH, `checked-${runs}.json`),
+    channel: CHANNEL,
+    alephApi: "https://api.invalid",
+    verbose: o.verbose === true,
+    fromExport: file,
+    solanaRpc: RPC,
+    log: MIRROR,
+    ...(o.offline === true ? { offline: true } : {}),
+  };
+  const { exitCode, output } = await runRecover(args, ALICE_KEY, deps);
+  return { exitCode, output: output as RecoveryOutput, stderr, events };
+}
+
+const LOG_ORIGIN = new URL(MIRROR).origin;
+/** The size of the fixture's log. */
+const FIXTURE_SIZE = slotsOf(whole).slots.length;
+const CHECKED_NOTICE =
+  `Checked against the public log at ${LOG_ORIGIN}, which held ${FIXTURE_SIZE} entries: this ` +
+  "file holds every one of yours among them, and every deployment of yours from before the log " +
+  "started. Anything you changed after that may be missing from it.";
+const ANCHOR_READ =
+  `The newest anchor of any size that the Solana RPC at ${new URL(RPC).origin} listed for the ` +
+  "log keys that signed this file's checkpoint was no larger than the log served.";
+const TODAYS_LIMIT = "could have left out everything after any point";
+const NEWEST_UNREAD =
+  "The newest anchor on Solana could not be read, so the tool could not check that the log at " +
+  `${LOG_ORIGIN} served its newest checkpoint: this rests on that log alone.`;
+
+function noticeOf(output: RecoveryOutput): string {
+  expect(output.warnings[0]?.code).toBe("EXPORT_COMPLETENESS_UNPROVEN");
+  return output.warnings[0]?.detail ?? "";
+}
+
+/** The fixture's log, every entry in the file. */
+const honestLog = () => checkableLog(whole, slotsOf(whole).slots);
+
+it("runs the check in recover --from-export and names the origin in the notice", async () => {
+  const { exitCode, output } = await recoverChecked({ log: honestLog() });
+  expect(exitCode).toBe(0);
+  expect(output.complete).toBe(true);
+  expect(codes(output).filter((c) => c.startsWith("LOG_") || c.startsWith("EXPORT_B"))).toEqual([]);
+  const notice = noticeOf(output);
+  expect(notice).toContain(CHECKED_NOTICE);
+  expect(notice).toContain(NEWEST_UNREAD);
+  expect(notice).not.toContain(TODAYS_LIMIT);
+});
+
+it("names the RPC the newest anchor was read from, once the anchor was read", async () => {
+  const log = honestLog();
+  const file = slotsOf(log.text);
+  const size = file.slots.length;
+  const root = checkpointRoot(file.header.checkpoint);
+  const { exitCode, output } = await recoverChecked({ log, anchors: [{ size, root }] });
+  expect(exitCode).toBe(0);
+  expect(codes(output).filter((c) => c.startsWith("ANCHOR_"))).toEqual([]);
+  const notice = noticeOf(output);
+  expect(notice).toContain(CHECKED_NOTICE);
+  expect(notice).toContain(ANCHOR_READ);
+  expect(notice).not.toContain(NEWEST_UNREAD);
+});
+
+it("says only the newest anchor was not read when the file's own anchor was", async () => {
+  const above = [padSlot(STRANGER.address, 1), padSlot(STRANGER.address, 2)];
+  const log = checkableLog(whole, slotsOf(whole).slots, { above });
+  const file = slotsOf(log.text);
+  const head = log.mirrored.head ?? "";
+  const anchors = [
+    { size: Number(head.split("\n")[1]), root: checkpointRoot(head) },
+    { size: file.slots.length, root: checkpointRoot(file.header.checkpoint) },
+  ];
+  const run = await recoverChecked({ log, anchors, refuseFirstTransaction: true });
+  expect(run.exitCode).toBe(0);
+  expect(run.output.complete).toBe(true);
+  const own = run.stderr.filter((line) => line.includes("Solana anchor:"));
+  expect(own).toHaveLength(1);
+  expect(own[0]).toContain(`anchoring size ${file.slots.length} with this file's root`);
+  const notice = noticeOf(run.output);
+  expect(notice).toContain(NEWEST_UNREAD);
+  expect(notice).not.toContain(ANCHOR_READ);
+});
+
+/** The root of the first `size` entries of the log `text` is cut from. */
+function rootAt(text: string, size: number): string {
+  return forgeLog(text, slotsOf(text).slots.slice(0, size)).root;
+}
+
+it("follows the check's anchor: a smaller anchor read, the file's own not found", async () => {
+  const log = honestLog();
+  const smaller = { size: FIXTURE_SIZE - 3, root: rootAt(log.text, FIXTURE_SIZE - 3) };
+  const { exitCode, output } = await recoverChecked({ log, anchors: [smaller] });
+  expect(exitCode).toBe(0);
+  const unchecked = output.warnings.find((w) => w.code === "ANCHOR_UNCHECKED");
+  expect(unchecked?.detail).toContain(`none is an anchor of size ${FIXTURE_SIZE}`);
+  expect(noticeOf(output)).toContain(ANCHOR_READ);
+  expect(noticeOf(output)).toContain("of any size");
+});
+
+it("keeps today's notice when an anchor shows another history, the log's passed", async () => {
+  const log = honestLog();
+  const root = checkpointRoot(slotsOf(log.text).header.checkpoint);
+  const anchors = [
+    { size: FIXTURE_SIZE, root },
+    { size: FIXTURE_SIZE, root: "cd".repeat(32) },
+  ];
+  const { exitCode, output, stderr } = await recoverChecked({ log, anchors });
+  expect(exitCode).toBe(3);
+  expect(codes(output)).toContain("ANCHOR_MISMATCH");
+  expect(codes(output).filter((c) => c.startsWith("LOG_"))).toEqual([]);
+  expect(stderr.join("\n")).toContain(`checked against the public log at ${LOG_ORIGIN}`);
+  expect(noticeOf(output)).toContain(TODAYS_LIMIT);
+});
+
+it("keeps today's notice for a failure only the rebuild finds, the log's passed", async () => {
+  const stranger = projectA("stranger", LOG_TIME + 60, STRANGER);
+  const log = checkableLog(whole, [...slotsOf(whole).slots, stranger]);
+  const { exitCode, output, stderr } = await recoverChecked({ log });
+  expect(exitCode).toBe(3);
+  expect(codes(output)).toContain("UNTRUSTED_MESSAGE");
+  expect(codes(output).filter((c) => c.startsWith("LOG_") || c.startsWith("EXPORT_L"))).toEqual([]);
+  expect(stderr.join("\n")).toContain(`checked against the public log at ${LOG_ORIGIN}`);
+  expect(noticeOf(output)).toContain(TODAYS_LIMIT);
+  expect(noticeOf(output)).not.toContain("holds every one");
+});
+
+it("says with --verbose how much it fetched from the log", async () => {
+  const { stderr } = await recoverChecked({ log: honestLog(), verbose: true });
+  const line = stderr.find((l) => l.includes("bytes fetched"));
+  expect(line).toMatch(
+    new RegExp(
+      "^\\[recover\\] Public log: 3 requests, [1-9][0-9]* bytes fetched from the public log " +
+        `at ${MIRROR}$`,
+    ),
+  );
+});
+
+/** The root a checkpoint note states, as hex. */
+function checkpointRoot(note: string): string {
+  return Buffer.from(note.split("\n")[2] ?? "", "base64").toString("hex");
+}
+
+it("asks the Solana RPC, and has its answer, before it asks the log", async () => {
+  const { events } = await recoverChecked({ log: honestLog() });
+  const firstLog = events.indexOf("log:asked");
+  expect(firstLog).toBeGreaterThan(0);
+  expect(events.lastIndexOf("rpc:answered")).toBeLessThan(firstLog);
+  expect(events.slice(firstLog)).not.toContain("rpc:asked");
+});
+
+it("makes no request to the log with --offline, and says the check was not done", async () => {
+  const { exitCode, output } = await recoverChecked({ log: honestLog(), offline: true });
+  expect(requested).toEqual([]);
+  expect(exitCode).toBe(0);
+  const unchecked = output.warnings.filter((w) => w.code === "LOG_UNCHECKED");
+  expect(unchecked).toHaveLength(1);
+  expect(unchecked[0]?.detail).toContain("--offline");
+  expect(noticeOf(output)).toContain(TODAYS_LIMIT);
+});
+
+it("is complete false and exit 3 when the log holds an entry the file lacks", async () => {
+  const log = checkableLog(whole, slotsOf(whole).slots, { above: [padSlot(ALICE, 1)] });
+  const { exitCode, output, stderr } = await recoverChecked({ log });
+  expect(exitCode).toBe(3);
+  expect(output.complete).toBe(false);
+  expect(codes(output)).toContain("EXPORT_BEHIND_LOG");
+  expect(noticeOf(output)).toContain(TODAYS_LIMIT);
+  expect(noticeOf(output)).not.toContain("holds every one");
+  expect(stderr.join("\n")).toContain("EXPORT_BEHIND_LOG");
+});
+
+it("leaves complete as it is when the log does not answer", async () => {
+  const cases: Array<Record<string, MirrorFault>> = [
+    { checkpoint: { status: 503 } },
+    {
+      checkpoint: { status: 429 },
+    },
+  ];
+  for (const faults of cases) {
+    const { exitCode, output } = await recoverChecked({ log: honestLog(), faults });
+    expect(exitCode).toBe(0);
+    expect(output.complete).toBe(true);
+    const unchecked = output.warnings.filter((w) => w.code === "LOG_UNCHECKED");
+    expect(unchecked).toHaveLength(1);
+    expect(unchecked[0]?.detail).toContain(LOG_ORIGIN);
+    expect(noticeOf(output)).toContain(TODAYS_LIMIT);
+  }
+});
+
+it("keeps today's notice for a file that fails a check of its own, the log's passed", async () => {
+  const newest = projectA("v2-newest", LOG_TIME + 60);
+  const { slots, exports } = slotsOf(whole);
+  const log = checkableLog(whole, [...slots, newest], {
+    exports: [...exports, asExportLine(newest, "project")],
+  });
+  const { exitCode, output, stderr } = await recoverChecked({ log });
+  expect(exitCode).toBe(3);
+  expect(rejectedNaming(output, newest)).toHaveLength(1);
+  expect(codes(output).filter((c) => c.startsWith("LOG_"))).toEqual([]);
+  expect(stderr.join("\n")).toContain(`checked against the public log at ${LOG_ORIGIN}`);
+  expect(noticeOf(output)).toContain(TODAYS_LIMIT);
+  expect(noticeOf(output)).not.toContain("holds every one");
+});
+
+it("says the check was not made when the file's own checkpoint is not trusted", async () => {
+  const log = honestLog();
+  const lines = linesOf(log.text).slice(0, -1);
+  const broken = withEnd([{ ...lines[0], checkpoint: 1 }, ...lines.slice(1)]);
+  const { output } = await recoverChecked({ log: { ...log, text: broken } });
+  expect(requested).toEqual([]);
+  const unchecked = output.warnings.filter((w) => w.code === "LOG_UNCHECKED");
+  expect(unchecked).toHaveLength(1);
+  expect(unchecked[0]?.detail).toContain("checkpoint");
+  expect(noticeOf(output)).toContain(TODAYS_LIMIT);
 });

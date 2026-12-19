@@ -14,7 +14,9 @@ import { Wallet } from "ethers";
 import { ExportReadError } from "./export-source.js";
 import { endpointRefusal, originOf, readCapped, under } from "./http.js";
 import { MAX_EXPORT_BYTES, type OwnerExportFile, readOwnerExport } from "./owner-export.js";
-import type { RunDeps } from "./run.js";
+import { UNSHOWN_AFTER_LOG, logCheckedText } from "./owner-export-verify.js";
+import { FAILURE_CODES, type OwnerCheckArgs, type RunDeps, checkOwnerExport } from "./run.js";
+import type { RecoveryWarning } from "./types.js";
 
 /**
  * The `download` command (spec 2026-12-16-owner-export § 6): fetches the owner's export from
@@ -32,8 +34,8 @@ const MAX_REFUSAL_BYTES = 4096;
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const SECONDS = /^[0-9]{1,6}$/;
 
-/** What `download` is given. */
-export type DownloadArgs = { address: string; output: string; api: string };
+/** What `download` is given: the check of the file it places takes the rest. */
+export type DownloadArgs = OwnerCheckArgs & { output: string; api: string };
 
 /** A download that was refused or did not finish; the message is the line the owner reads. */
 class DownloadError extends Error {}
@@ -253,14 +255,79 @@ async function readSaved(part: string): Promise<OwnerExportFile> {
   }
 }
 
-/** Throws unless `part` is an owner's export of `address` whose `end` line fits (check 1). */
-async function checkWhole(part: string, address: string): Promise<void> {
-  const { problems, header } = await readSaved(part);
-  const cut = problems.find((p) => p.code === "EXPORT_TRUNCATED");
+/**
+ * `part` as read, when it is an owner's export of `address` whose `end` line fits (check 1);
+ * throws otherwise.
+ */
+async function checkWhole(part: string, address: string): Promise<OwnerExportFile> {
+  const file = await readSaved(part);
+  const cut = file.problems.find((p) => p.code === "EXPORT_TRUNCATED");
   if (cut !== undefined) throw new DownloadError(`${cut.detail}. Try again`);
-  if (header.owner !== null && header.owner !== address) {
-    throw new DownloadError(`the file Stasho sent is made for ${header.owner}, not ${address}`);
+  const { owner } = file.header;
+  if (owner !== null && owner !== address) {
+    throw new DownloadError(`the file Stasho sent is made for ${owner}, not ${address}`);
   }
+  return file;
+}
+
+/** The codes after which the owner's next step is a newer file. */
+const OLDER = new Set(["EXPORT_BEHIND_LOG", "EXPORT_PENDING"]);
+
+/**
+ * What a placed file that failed a check prints: one `error:` line naming each failure code and
+ * what to do, then each code's first failure as `recover` gives it, and how many more of it there
+ * are, one line each.
+ */
+function failedLines(faults: readonly RecoveryWarning[], output: string): string[] {
+  const byCode = new Map<string, RecoveryWarning[]>();
+  for (const fault of faults) byCode.set(fault.code, [...(byCode.get(fault.code) ?? []), fault]);
+  const codes = [...byCode.keys()];
+  const older = codes.some((code) => OLDER.has(code))
+    ? " This file is older than your newest records: move it aside, or give another --output, " +
+      "and run download again in a few minutes."
+    : "";
+  const failed = codes.length === 1 ? "a check failed" : "checks failed";
+  const lines = [
+    `error: download: Your export is kept at ${output}, but ${failed}: ${codes.join(", ")}.` +
+      `${older} Each is said below; recover --from-export on the file lists every one.`,
+  ];
+  for (const [code, all] of byCode) {
+    lines.push(`[download] ${code}: ${all[0]?.detail ?? ""}`);
+    if (all.length > 1) lines.push(`[download] ${code}: ${all.length - 1} more like it`);
+  }
+  return lines;
+}
+
+/**
+ * The placed file's checks (`checkOwnerExport`): exit 23, the file kept, when any of them found
+ * a failure (the file's own checks, the anchor on Solana, the check against the public log): an
+ * `error:` line naming each code, then each code's first failure in full (`failedLines`); else
+ * exit 0, with what the check against the log showed when it was made and passed.
+ */
+async function checkPlaced(
+  file: OwnerExportFile,
+  args: DownloadArgs,
+  deps: RunDeps,
+): Promise<{ exitCode: 0 | 23 }> {
+  let checked: Awaited<ReturnType<typeof checkOwnerExport>>;
+  try {
+    checked = await checkOwnerExport(file, args, deps, "download");
+  } catch (err) {
+    if (!(err instanceof ExportReadError)) throw err;
+    const kept = `Your export is kept at ${args.output}, but it could not be checked`;
+    deps.stderr(`error: download: ${kept}: ${err.message}`);
+    return { exitCode: 23 };
+  }
+  const { verified, added, shown } = checked;
+  const faults = [...verified.warnings, ...added].filter((w) => FAILURE_CODES.has(w.code));
+  if (faults.length > 0) {
+    for (const line of failedLines(faults, args.output)) deps.stderr(line);
+    return { exitCode: 23 };
+  }
+  if (shown?.log.result === "checked") {
+    deps.stderr(`[download] ${logCheckedText(shown.log, shown.rpc)} ${UNSHOWN_AFTER_LOG}`);
+  }
+  return { exitCode: 0 };
 }
 
 /**
@@ -278,14 +345,21 @@ async function checkWhole(part: string, address: string): Promise<void> {
  * `.part` this run created. When something appeared at `<output>` during the download, the
  * whole, checked file is kept at `<output>.part` and the line says so.
  *
+ * The placed file is then checked as `recover --from-export` checks it (`checkOwnerExport`):
+ * checks 2 to 6, check 7 on Solana, then the check against the public log (`args.log`); under
+ * `args.offline`, neither of the last two. What only `recover` finds (decryption, the sender
+ * check, the rebuild) is not run.
+ *
  * Returns:
- *   Exit 0 when the file is written, 22 otherwise.
+ *   Exit 0 when the file is written and no check found a failure (a check not made, such as the
+ *   log's when it does not answer, is no failure); 23 when it is written and kept, but a check
+ *   failed; 22 when it is not written.
  */
 export async function runDownload(
   args: DownloadArgs,
   userPrivKey: Buffer,
   deps: RunDeps,
-): Promise<{ exitCode: 0 | 22 }> {
+): Promise<{ exitCode: 0 | 22 | 23 }> {
   const refusal = refusalBefore(args, userPrivKey);
   if (refusal !== null) return failed(deps, `${refusal}. Nothing was written.`);
   const part = `${args.output}.part`;
@@ -296,12 +370,14 @@ export async function runDownload(
     return failed(deps, `cannot create ${part}: ${(err as Error).message}. No request was made.`);
   }
   let bytes: number;
+  let file: OwnerExportFile;
   try {
     bytes = await fetchInto(fd, args, userPrivKey, deps);
-    await checkWhole(part, args.address.toLowerCase());
+    file = await checkWhole(part, args.address.toLowerCase());
   } catch (err) {
     rmSync(part, { force: true });
     return failed(deps, `${(err as Error).message}. Nothing was written.`);
   }
-  return place(part, args.output, bytes, deps);
+  const placed = place(part, args.output, bytes, deps);
+  return placed.exitCode === 0 ? checkPlaced(file, args, deps) : placed;
 }

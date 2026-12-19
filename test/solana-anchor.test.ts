@@ -411,7 +411,10 @@ describe("a contrary anchor behind or beside a matching one", () => {
   });
 
   it("is a mismatch when one log key anchored this root and another key another", async () => {
-    for (const keys of [[LOG_KEY, KEY_B], [KEY_B, LOG_KEY]]) {
+    for (const keys of [
+      [LOG_KEY, KEY_B],
+      [KEY_B, LOG_KEY],
+    ]) {
       const rpc = oneAnchor({});
       rpc.listing.set(ADDRESS_B, [anchorRow(7, OTHER)]);
       rpc.txs.set(signature(7), { payer: ADDRESS_B, memos: [OTHER] });
@@ -474,7 +477,9 @@ describe("check 7 in a run over an owner's export", () => {
   const FIXTURE = new URL("./fixtures/owner-export/whole.ndjson", import.meta.url);
   const ALICE_KEY = Buffer.from("c4".repeat(32), "hex");
   const ALICE = new Wallet(`0x${ALICE_KEY.toString("hex")}`).address;
-  const REGISTRY = [REGISTRY_WALLET.address.toLowerCase()];
+  const REGISTRY = [
+    { address: REGISTRY_WALLET.address.toLowerCase(), from: 0, to: null, reason: null },
+  ];
   const SCRATCH = mkdtempSync(join(tmpdir(), "solana-anchor-run-"));
   afterAll(() => {
     rmSync(SCRATCH, { recursive: true, force: true });
@@ -571,5 +576,101 @@ describe("check 7 in a run over an owner's export", () => {
 
   it("asks the public RPC when none is named", () => {
     expect(DEFAULT_SOLANA_RPC).toBe("https://api.mainnet-beta.solana.com");
+  });
+});
+
+describe("the newest anchor a log key paid for", () => {
+  const NEWER_ROOT = "ef".repeat(32);
+
+  it("names the newest anchor a log key paid for, of any size", async () => {
+    const strangers = formatLogAnchor({ size: 900, root: OTHER_ROOT });
+    const own = formatLogAnchor({ size: 500, root: NEWER_ROOT });
+    const rows = [
+      { signature: signature(1), memo: memoField([strangers]) },
+      ...fillers(5, 100),
+      { signature: signature(2), memo: memoField([own]) },
+      ...fillers(5, 200),
+      { signature: ANCHOR_SIG, memo: memoField([HONEST]) },
+    ];
+    const rpc = rpcOf(rows, {
+      [signature(1)]: { payer: STRANGER, memos: [strangers] },
+      [signature(2)]: { payer: LOG_ADDRESS, memos: [own] },
+      [ANCHOR_SIG]: { payer: LOG_ADDRESS, memos: [HONEST] },
+    });
+    const reading = await check(rpc);
+    expect(reading.result).toBe("anchored");
+    expect(reading.newest).toEqual({ size: 500, root: NEWER_ROOT, blockTime: 1_765_000_000 });
+    const fetched = rpc.requests.filter((r) => r.method === "getTransaction");
+    expect(fetched.map((r) => r.params[0])).toEqual([signature(1), signature(2), ANCHOR_SIG]);
+  });
+
+  it("is the anchor of the asked size when that is the newest, fetched once", async () => {
+    const rpc = oneAnchor({});
+    const reading = await check(rpc);
+    expect(reading.newest).toEqual({ size: SIZE, root: ROOT, blockTime: 1_765_000_000 });
+    expect(rpc.requests.filter((r) => r.method === "getTransaction")).toHaveLength(1);
+  });
+
+  it("names none when no log key paid for an anchor", async () => {
+    expect((await check(oneAnchor({ payer: STRANGER }))).newest).toBeNull();
+    expect(
+      (await check(oneAnchor({ err: { InstructionError: [0, "Custom"] } }))).newest,
+    ).toBeNull();
+    expect((await check(rpcOf(fillers(10, 0)))).newest).toBeNull();
+  });
+
+  it("names the larger of the newest anchors of two log keys", async () => {
+    const keyB = Uint8Array.from({ length: 32 }, (_, i) => 0x10 + i);
+    const addressB = base58(keyB);
+    const later = formatLogAnchor({ size: 700, root: NEWER_ROOT });
+    const rpc = oneAnchor({});
+    rpc.listing.set(addressB, [{ signature: signature(7), memo: memoField([later]) }]);
+    rpc.txs.set(signature(7), { payer: addressB, memos: [later] });
+    const fetchImpl = rpcFetch(rpc);
+    const query = { size: SIZE, root: ROOT, rpcUrl: RPC, fetchImpl };
+    const reading = await readAnchor({ ...query, logKeys: [LOG_KEY, keyB] });
+    expect(reading.result).toBe("anchored");
+    expect(reading.newest?.size).toBe(700);
+  });
+
+  it("keeps check 7's answer and names none when a newer anchor cannot be read", async () => {
+    const newer = formatLogAnchor({ size: 40, root: NEWER_ROOT });
+    const rows = [
+      { signature: signature(1), memo: memoField([newer]) },
+      { signature: ANCHOR_SIG, memo: memoField([HONEST]) },
+    ];
+    const rpc = rpcOf(rows, {
+      [signature(1)]: null,
+      [ANCHOR_SIG]: { payer: LOG_ADDRESS, memos: [HONEST] },
+    });
+    const reading = await check(rpc);
+    expect(reading.result).toBe("anchored");
+    expect(reading.newest).toBeNull();
+  });
+
+  it("reads at most three transactions a key for the newest anchor, newest first", async () => {
+    const own = formatLogAnchor({ size: 500, root: NEWER_ROOT });
+    const behind = (strangers: number) => {
+      const memos = Array.from({ length: strangers }, (_, i) =>
+        formatLogAnchor({ size: 900 + i, root: OTHER_ROOT }),
+      );
+      const rows = [
+        ...memos.map((memo, i) => ({ signature: signature(10 + i), memo: memoField([memo]) })),
+        { signature: signature(2), memo: memoField([own]) },
+        { signature: ANCHOR_SIG, memo: memoField([HONEST]) },
+      ];
+      const txs: Record<string, Tx> = {
+        [signature(2)]: { payer: LOG_ADDRESS, memos: [own] },
+        [ANCHOR_SIG]: { payer: LOG_ADDRESS, memos: [HONEST] },
+      };
+      memos.forEach((memo, i) => {
+        txs[signature(10 + i)] = { payer: STRANGER, memos: [memo] };
+      });
+      return rpcOf(rows, txs);
+    };
+    expect((await check(behind(2))).newest?.size).toBe(500);
+    const capped = await check(behind(3));
+    expect(capped.result).toBe("anchored");
+    expect(capped.newest).toBeNull();
   });
 });

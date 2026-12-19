@@ -460,10 +460,18 @@ describe("download CLI", () => {
     return runCliWith(["download", ...args], key, OFF_NETWORK);
   }
 
-  it("writes a whole export at mode 0600 and exits 0", async () => {
+  /**
+   * The fixture's log is held to a test registry key, not the tool's, so the download is kept
+   * and exits 23 on `LOG_KEYS_UNTRUSTED`: the CLI has no way to name another registry.
+   */
+  const KEPT_UNTRUSTED = 23;
+
+  it("writes a whole export at mode 0600, kept with exit 23 on another registry key", async () => {
     const output = join(dir, "export.ndjson");
     const res = await download(["--address", ALICE, "--output", output, "--api", base]);
-    expect(res.code).toBe(0);
+    expect(res.code).toBe(KEPT_UNTRUSTED);
+    const kept = `Your export is kept at ${output}, but checks failed: LOG_KEYS_UNTRUSTED`;
+    expect(res.stderr).toContain(kept);
     expect(readFileSync(output)).toEqual(fixture);
     expect(statSync(output).mode & 0o777).toBe(0o600);
     expect(asked.at(-1)?.url).toBe("/api/owner-export");
@@ -504,16 +512,57 @@ describe("download CLI", () => {
       ALICE_HEX,
       OFF_NETWORK,
     );
-    expect(res.code, res.stderr).toBe(0);
+    expect(res.code, res.stderr).toBe(KEPT_UNTRUSTED);
     expect(readFileSync(output)).toEqual(fixture);
   }, 30_000);
 
-  it("without --output exits 2 and prints a usage that names download and exit 22", async () => {
+  it("without --output exits 2; its usage names download, exits 22 and 23", async () => {
     const res = await download(["--address", ALICE]);
     expect(res.code).toBe(2);
     expect(res.stderr).toContain("download --address");
     expect(res.stderr).toMatch(/\n {2}22 /);
+    expect(res.stderr).toMatch(/\n {2}23 /);
+    expect(res.stderr).toContain("--log URL");
   }, 30_000);
+
+  it("reads --log, --solana-rpc and --offline", async () => {
+    const output = join(dir, "offline.ndjson");
+    const res = await download([
+      "--address", ALICE, "--output", output, "--api", base, "--log", "https://log.invalid/l",
+      "--solana-rpc", "https://rpc.invalid", "--offline",
+    ]);
+    expect(res.code, res.stderr).toBe(KEPT_UNTRUSTED);
+    expect(readFileSync(output)).toEqual(fixture);
+  }, 30_000);
+
+  it("refuses a --log that is not https, localhost apart, before any request", async () => {
+    const before = asked.length;
+    for (const log of ["http://log.example", "https://log.example/?x=1", "https://u@log.example"]) {
+      const output = join(dir, "log-refused.ndjson");
+      const res = await download([
+        "--address", ALICE, "--output", output, "--api", base, "--log", log,
+      ]);
+      expect(res.code, log).toBe(2);
+      expect(res.stderr).toMatch(/--log is refused/);
+      expect(existsSync(output)).toBe(false);
+    }
+    expect(asked.length).toBe(before);
+  }, 60_000);
+});
+
+describe("recover CLI --log", () => {
+  it("refuses a --log that is not https, localhost apart, before any request", async () => {
+    for (const log of ["http://log.example", "https://log.example/#f", "https://log.example?"]) {
+      const output = join(tmpdir(), "never-written.json");
+      const res = await runCli([
+        "--address", WALLET.address, "--output", output, "--aleph-api", "https://api.invalid",
+        "--log", log,
+      ]);
+      expect(res.code, log).toBe(2);
+      expect(res.stderr).toMatch(/--log is refused/);
+      expect(existsSync(output)).toBe(false);
+    }
+  }, 60_000);
 });
 
 describe("recover CLI Solana flags", () => {
@@ -571,6 +620,21 @@ describe("recover CLI arguments", () => {
     expect(existsSync(output)).toBe(false);
   }, 60_000);
 
+  it("a value flag with no value after it exits 2 before any request", async () => {
+    const file = await exportFile();
+    const output = join(dir, "bare.json");
+    for (const flag of ["--log", "--solana-rpc", "--channel", "--aleph-api"]) {
+      const res = await runCli([
+        "recover", "--address", WALLET.address, "--output", output, "--from-export", file,
+        "--offline", flag,
+      ]);
+      expect(res.code, flag).toBe(2);
+      expect(res.stderr).toContain(`recover: ${flag} needs a value`);
+    }
+    expect(asked).toBe(0);
+    expect(existsSync(output)).toBe(false);
+  }, 60_000);
+
   it("reads every flag recover documents, in the form it documents", async () => {
     const file = await exportFile();
     const output = join(dir, "every-flag.json");
@@ -578,7 +642,7 @@ describe("recover CLI arguments", () => {
       [
         "recover", "--address", WALLET.address, "--output", output, "--channel", CHANNEL,
         "--aleph-api", api, "--from-export", file, "--solana-rpc", "https://rpc.invalid",
-        "--offline", "--verbose", "--stdin",
+        "--log", "https://log.invalid/records-log", "--offline", "--verbose", "--stdin",
       ],
       "",
       {},

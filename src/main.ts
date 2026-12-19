@@ -3,6 +3,7 @@ import { Wallet } from "ethers";
 import { runBundle } from "./bundle.js";
 import { DEFAULT_API, runDownload } from "./download.js";
 import { endpointRefusal } from "./http.js";
+import { DEFAULT_LOG } from "./log-check.js";
 import { runRecover } from "./run.js";
 import type { RunDeps } from "./run.js";
 import { DEFAULT_SOLANA_RPC } from "./solana-anchor.js";
@@ -18,6 +19,7 @@ interface CliArgs {
   fromExport?: string;
   solanaRpc: string;
   offline: boolean;
+  log: string;
 }
 
 const DEFAULTS = {
@@ -25,6 +27,7 @@ const DEFAULTS = {
   alephApi: "https://api.aleph.im",
   solanaRpc: DEFAULT_SOLANA_RPC,
   api: DEFAULT_API,
+  log: DEFAULT_LOG,
 } as const;
 
 // Exit codes — documented so users can script around them.
@@ -38,6 +41,7 @@ const EXIT = {
   ALEPH_API_UNREACHABLE: 20,
   EXPORT_UNREADABLE: 21,
   DOWNLOAD_FAILED: 22,
+  LOG_CHECK_FAILED: 23,
   BUNDLE_HASH_MISMATCH: 30,
   ENCRYPTION_KEY_MISMATCH: 31,
   BUNDLE_INPUT_INVALID: 32,
@@ -45,7 +49,7 @@ const EXIT = {
   UNEXPECTED: 99,
 } as const;
 
-type ValueFlag = "address" | "output" | "channel" | "alephApi" | "fromExport" | "solanaRpc";
+type ValueFlag = "address" | "output" | "channel" | "alephApi" | "fromExport" | "solanaRpc" | "log";
 
 const VALUE_FLAGS: Readonly<Record<string, ValueFlag>> = {
   "--address": "address",
@@ -54,22 +58,13 @@ const VALUE_FLAGS: Readonly<Record<string, ValueFlag>> = {
   "--aleph-api": "alephApi",
   "--from-export": "fromExport",
   "--solana-rpc": "solanaRpc",
+  "--log": "log",
 };
 
 const BOOLEAN_FLAGS: Readonly<Record<string, "verbose" | "stdin" | "offline">> = {
   "--verbose": "verbose",
   "--stdin": "stdin",
   "--offline": "offline",
-};
-
-/** The value a flag takes when it is the last argument. */
-const MISSING_VALUE: Readonly<Record<ValueFlag, string>> = {
-  address: "",
-  output: "",
-  channel: DEFAULTS.channel,
-  alephApi: DEFAULTS.alephApi,
-  fromExport: "",
-  solanaRpc: DEFAULTS.solanaRpc,
 };
 
 /** Prints the usage and exits 0 when `a` asks for help. */
@@ -85,15 +80,13 @@ type FlagTable<A> = {
   command: string;
   values: Readonly<Record<string, keyof A>>;
   switches: Readonly<Record<string, keyof A>>;
-  /** The value a value flag takes when it is the last argument; "" unless named. */
-  missing?: Readonly<Partial<Record<keyof A, string>>>;
 };
 
 /**
  * Reads `argv` into `args` by `table`, skipping a bare `--` wherever it stands between flags.
  * Any other argument the command does not know, a `--flag=value` form or a stray word included,
- * is exit 2 with the usage before any request: an ignored argument would make the run one that
- * was not asked for.
+ * and a value flag with no value after it, is exit 2 with the usage before any request: an
+ * ignored argument would make the run one that was not asked for.
  */
 function readFlags<A extends object>(args: A, argv: readonly string[], table: FlagTable<A>) {
   const fields = args as Record<keyof A, unknown>;
@@ -102,7 +95,7 @@ function readFlags<A extends object>(args: A, argv: readonly string[], table: Fl
     if (a === "--") continue;
     const value = flagIn(table.values, a);
     const on = flagIn(table.switches, a);
-    if (value !== undefined) fields[value] = argv[++i] ?? table.missing?.[value] ?? "";
+    if (value !== undefined) fields[value] = argv[++i] ?? refuseMissing(table.command, a);
     else if (on !== undefined) fields[on] = true;
     else refuseArgument(table.command, a);
   }
@@ -111,6 +104,12 @@ function readFlags<A extends object>(args: A, argv: readonly string[], table: Fl
 /** The field `map` names for the argument `a`, from its own keys only, or undefined. */
 function flagIn<F>(map: Readonly<Record<string, F>>, a: string): F | undefined {
   return Object.hasOwn(map, a) ? map[a] : undefined;
+}
+
+function refuseMissing(command: string, flag: string): never {
+  process.stderr.write(`error: ${command}: ${flag} needs a value\n`);
+  printUsage();
+  return process.exit(EXIT.MISSING_REQUIRED_ARG);
 }
 
 function refuseArgument(command: string, a: string): never {
@@ -124,8 +123,23 @@ const RECOVER_FLAGS: FlagTable<CliArgs> = {
   command: "recover",
   values: VALUE_FLAGS,
   switches: BOOLEAN_FLAGS,
-  missing: MISSING_VALUE,
 };
+
+/**
+ * Exits 2 before any request when `--solana-rpc` or `--log` is refused: https unless on
+ * localhost, no user name, password or fragment, and no query in the log's address.
+ */
+function refuseEndpoints(args: { solanaRpc: string; log: string }): void {
+  const refusals: Array<[string, string | null]> = [
+    ["--solana-rpc", endpointRefusal(args.solanaRpc, { query: true })],
+    ["--log", endpointRefusal(args.log, { query: false })],
+  ];
+  for (const [flag, refused] of refusals) {
+    if (refused === null) continue;
+    process.stderr.write(`error: ${flag} is refused: ${refused}\n`);
+    process.exit(EXIT.MISSING_REQUIRED_ARG);
+  }
+}
 
 function parseArgs(argv: string[]): CliArgs {
   const args: CliArgs = {
@@ -137,17 +151,14 @@ function parseArgs(argv: string[]): CliArgs {
     stdin: false,
     solanaRpc: DEFAULTS.solanaRpc,
     offline: false,
+    log: DEFAULTS.log,
   };
   readFlags(args, argv, RECOVER_FLAGS);
   if (!args.address || !args.output || args.fromExport === "") {
     printUsage();
     process.exit(EXIT.MISSING_REQUIRED_ARG);
   }
-  const refused = endpointRefusal(args.solanaRpc, { query: true });
-  if (refused !== null) {
-    process.stderr.write(`error: --solana-rpc is refused: ${refused}\n`);
-    process.exit(EXIT.MISSING_REQUIRED_ARG);
-  }
+  refuseEndpoints(args);
   return args;
 }
 
@@ -171,7 +182,9 @@ Options:
   --from-export PATH  Read messages from an export file or directory instead of the network API
   --solana-rpc URL Solana RPC that check 7 of an owner's export asks for its anchor; the check
                    rests on this RPC's answer (default: ${DEFAULTS.solanaRpc})
-  --offline        Leave check 7 undone: no request to Solana
+  --log URL        Public log an owner's export is checked against, https unless on localhost,
+                   no query (default: ${DEFAULTS.log})
+  --offline        Leave check 7 and the check against the log undone: no request to either
   --verbose        Print progress to stderr
   --stdin          Read USER_PRIVATE_KEY from stdin instead of env
   --help, -h       Print this help
@@ -186,7 +199,8 @@ download options (your owner's export; the key signs the request here and is nev
   --address ADDR     The wallet the key belongs to
   --output PATH      Where to write the file; it and <output>.part must not exist yet
   --api URL          Stasho API, https unless on localhost (default: ${DEFAULTS.api})
-  --stdin as above
+  --solana-rpc URL, --log URL, --offline, --stdin as above: the file written is then
+                     checked as recover --from-export checks it
 
 Environment:
   USER_PRIVATE_KEY  Hex-encoded wallet private key (0x-prefixed or not).
@@ -194,10 +208,13 @@ Environment:
 
 Exit codes:
   0   Complete: every record was recovered
-  2   Missing required argument, an argument recover or download does not know (a
-      --flag=value form included), or a --solana-rpc that is refused (not https off
-      localhost, a user name, password or fragment)
-  3   Incomplete: the file is written, but some records were lost
+  2   Missing required argument, a flag with no value after it, an argument recover or
+      download does not know (a --flag=value form included), or a --solana-rpc or --log
+      that is refused (not https off localhost, a user name, password or fragment; a
+      query in --log)
+  3   Incomplete: the file is written, but some records were lost or a check failed (a
+      record's, the anchor's on Solana, or the public log's, which may be another log
+      than this file's); the warnings say which
   10  Private key not provided
   11  Private key is not 32 bytes of hex
   12  Derived address does not match --address
@@ -205,6 +222,9 @@ Exit codes:
   21  The export file or directory cannot be read
   22  download: refused or not finished; nothing is left at --output (a whole file that
       could not be put there stays at <output>.part, and the message says so)
+  23  download: the file is written and kept at --output, but a check of it failed (its
+      own checks, the anchor on Solana, or the public log, which may hold something of
+      yours that it lacks); the message names each
   30  bundle: fetched bytes do not match the recorded bundleHash
   31  bundle: this key does not derive the recovery file's encryption key
   32  bundle: deployment not found, no bundleHash or cid, or not a recovery file
@@ -278,22 +298,40 @@ interface DownloadCliArgs {
   output: string;
   api: string;
   stdin: boolean;
+  solanaRpc: string;
+  offline: boolean;
+  log: string;
 }
 
 const DOWNLOAD_FLAGS: FlagTable<DownloadCliArgs> = {
   command: "download",
-  values: { "--address": "address", "--output": "output", "--api": "api" },
-  switches: { "--stdin": "stdin" },
+  values: {
+    "--address": "address",
+    "--output": "output",
+    "--api": "api",
+    "--solana-rpc": "solanaRpc",
+    "--log": "log",
+  },
+  switches: { "--stdin": "stdin", "--offline": "offline" },
 };
 
 /** The download's arguments (`readFlags`: an ignored `--api=…` would ask the default API). */
 function parseDownloadArgs(argv: string[]): DownloadCliArgs {
-  const args: DownloadCliArgs = { address: "", output: "", api: DEFAULTS.api, stdin: false };
+  const args: DownloadCliArgs = {
+    address: "",
+    output: "",
+    api: DEFAULTS.api,
+    stdin: false,
+    solanaRpc: DEFAULTS.solanaRpc,
+    offline: false,
+    log: DEFAULTS.log,
+  };
   readFlags(args, argv, DOWNLOAD_FLAGS);
   if ([args.address, args.output, args.api].includes("")) {
     printUsage();
     process.exit(EXIT.MISSING_REQUIRED_ARG);
   }
+  refuseEndpoints(args);
   return args;
 }
 

@@ -18,6 +18,18 @@ import { Wallet, verifyMessage } from "ethers";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { DEFAULT_API, runDownload } from "../src/download.js";
 import type { RunDeps } from "../src/run.js";
+import {
+  type CheckableLog,
+  MIRROR,
+  type MirrorFault,
+  REGISTRY_WALLET,
+  type Slot,
+  checkableLog,
+  fakeMirror,
+  fakeSolanaRpc,
+  padSlot,
+  slotsOf,
+} from "./helpers/log-forge.js";
 
 /** `linkSync` and `copyFileSync` as the real ones, so a test can make one fail once. */
 vi.mock("node:fs", async (importOriginal) => {
@@ -50,6 +62,11 @@ afterAll(() => {
   rmSync(SCRATCH, { recursive: true, force: true });
 });
 
+/** The registry key the fixture's log is held to; its file passes its own checks under it. */
+const FIXTURE_REGISTRY = [
+  { address: REGISTRY_WALLET.address.toLowerCase(), from: 0, to: null, reason: null },
+];
+
 type Sent = { url: string; init: RequestInit | undefined };
 
 function api(answer: () => Response, sent: Sent[]): typeof fetch {
@@ -72,8 +89,10 @@ async function download(
     fetchImpl: api(answer, sent),
     stderr: (line) => stderr.push(line),
     now: () => NOW,
+    registry: FIXTURE_REGISTRY,
   };
-  const args = { address: over.address ?? WALLET.address, output, api: over.api ?? DEFAULT_API };
+  const address = over.address ?? WALLET.address;
+  const args = { address, output, api: over.api ?? DEFAULT_API, offline: true };
   const { exitCode } = await runDownload(args, KEY, deps);
   return { exitCode, output, sent, stderr };
 }
@@ -368,5 +387,217 @@ describe("runDownload", () => {
     expect(exitCode).toBe(22);
     nothingLeft(output);
     expect(stderr[0]).toMatch(/could not reach https:\/\/api\.stasho\.xyz/);
+  });
+});
+
+describe("runDownload's check against the public log", () => {
+  const RPC = "https://rpc.invalid/";
+  const text = whole.toString("utf8");
+  const ORIGIN = new URL(MIRROR).origin;
+  const SIZE = slotsOf(text).slots.length;
+  const honest = () => checkableLog(text, slotsOf(text).slots);
+  const behind = () =>
+    checkableLog(text, slotsOf(text).slots, { above: [padSlot(WALLET.address, 1)] });
+
+  type DownloadOver = {
+    faults?: Record<string, MirrorFault>;
+    offline?: boolean;
+    /** The anchors the RPC lists, newest first; none makes the RPC fail. */
+    anchors?: { size: number; root: string }[];
+  };
+
+  /** The download of the file cut from `log`, the log at `MIRROR`, the RPC at `RPC`. */
+  async function checkedDownload(log: CheckableLog, o: DownloadOver = {}) {
+    runs += 1;
+    const output = join(SCRATCH, `checked-${runs}.ndjson`);
+    const mirror = fakeMirror(log.mirrored, o.faults);
+    const rpc = fakeSolanaRpc(o.anchors ?? []);
+    const sent: string[] = [];
+    const fetchImpl: typeof fetch = (input, init) => {
+      const url = String(input);
+      sent.push(url);
+      if (url.startsWith(`${MIRROR}/`)) return mirror.fetchImpl(input, init);
+      if (url.startsWith(DEFAULT_API)) return Promise.resolve(ok(log.text));
+      return rpc(input, init);
+    };
+    const stderr: string[] = [];
+    const deps: RunDeps = {
+      fetchImpl,
+      stderr: (line) => stderr.push(line),
+      now: () => NOW,
+      registry: FIXTURE_REGISTRY,
+    };
+    const args = {
+      address: WALLET.address,
+      output,
+      api: DEFAULT_API,
+      solanaRpc: RPC,
+      log: MIRROR,
+      ...(o.offline === true ? { offline: true } : {}),
+    };
+    const { exitCode } = await runDownload(args, KEY, deps);
+    return { exitCode, output, sent, stderr, text: log.text };
+  }
+
+  const exits =
+    "download exits 0 when checked or unchecked, and 23 with the file kept when the check fails";
+  it(exits, async () => {
+    const checked = await checkedDownload(honest());
+    expect(checked.exitCode).toBe(0);
+    expect(readFileSync(checked.output, "utf8")).toBe(checked.text);
+    const said = checked.stderr.filter((line) => line.includes("Checked against the public log"));
+    expect(said).toEqual([
+      `[download] Checked against the public log at ${ORIGIN}, which held ${SIZE} entries: ` +
+        "this file holds every one of yours among them, and every deployment of yours from " +
+        "before the log started. Anything you changed after that may be missing from it. The " +
+        "newest anchor on Solana could not be read, so the tool could not check that the log " +
+        `at ${ORIGIN} served its newest checkpoint: this rests on that log alone. The checks ` +
+        "cannot show one thing: that your projects, permissions and changes to deployments " +
+        "from before the log started are all there.",
+    ]);
+    expect(checked.stderr.join("\n")).not.toMatch(/checked against the public log/);
+
+    const unchecked = await checkedDownload(honest(), { faults: { checkpoint: { status: 503 } } });
+    expect(unchecked.exitCode).toBe(0);
+    expect(readFileSync(unchecked.output, "utf8")).toBe(unchecked.text);
+    expect(unchecked.stderr.join("\n")).toMatch(/not made.*503/);
+
+    const failed = await checkedDownload(behind());
+    expect(failed.exitCode).toBe(23);
+    expect(readFileSync(failed.output, "utf8")).toBe(failed.text);
+    expect(statSync(failed.output).mode & 0o777).toBe(0o600);
+    expect(existsSync(`${failed.output}.part`)).toBe(false);
+    expect(errorsOf(failed.stderr)).toEqual([
+      `error: download: Your export is kept at ${failed.output}, but a check failed: ` +
+        "EXPORT_BEHIND_LOG. This file is older than your newest records: move it aside, or give " +
+        "another --output, and run download again in a few minutes. Each is said below; recover " +
+        "--from-export on the file lists every one.",
+    ]);
+    const detail = failed.stderr.filter((line) => line.startsWith("[download] EXPORT_BEHIND_LOG"));
+    expect(detail).toHaveLength(1);
+    expect(detail[0]).toContain("This file is older than your newest records: the public log at");
+  });
+
+  /** The `error:` lines a download said. */
+  function errorsOf(stderr: readonly string[]): string[] {
+    return stderr.filter((line) => line.startsWith("error:"));
+  }
+
+  /** The honest log, with a line of the file that fails its own check. */
+  function withAlteredLine(above: Slot[] = []): CheckableLog {
+    const { slots, exports } = slotsOf(text);
+    const project = exports.find((line) => line.class === "project");
+    const altered = { ...project, body: `${project.body} ` };
+    return checkableLog(text, slots, { exports: [...exports, altered], above });
+  }
+
+  it("exits 23 for a file that fails a check of its own, the log's passed", async () => {
+    const run = await checkedDownload(withAlteredLine());
+    expect(run.exitCode).toBe(23);
+    expect(readFileSync(run.output, "utf8")).toBe(run.text);
+    const errors = errorsOf(run.stderr);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("but a check failed: EXPORT_LINE_REJECTED.");
+    expect(errors[0]).not.toContain("older than your newest records");
+    const said = run.stderr.filter((line) => line.startsWith("[download] EXPORT_LINE_REJECTED: "));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toMatch(/^\[download\] EXPORT_LINE_REJECTED: line \d+: /);
+    expect(run.stderr.join("\n")).not.toContain("holds every one");
+  });
+
+  it("exits 23 when the anchor shows another history, the log's check passed", async () => {
+    const log = honest();
+    const root = slotsOf(log.text).header.checkpoint.split("\n")[2];
+    const anchors = [
+      { size: SIZE, root: Buffer.from(root, "base64").toString("hex") },
+      { size: SIZE, root: "cd".repeat(32) },
+    ];
+    const run = await checkedDownload(log, { anchors });
+    expect(run.exitCode).toBe(23);
+    expect(errorsOf(run.stderr)).toHaveLength(1);
+    expect(errorsOf(run.stderr)[0]).toContain("but a check failed: ANCHOR_MISMATCH.");
+    expect(run.stderr.join("\n")).toContain("[download] ANCHOR_MISMATCH: the Solana RPC at");
+    expect(run.stderr.join("\n")).not.toContain("holds every one");
+  });
+
+  it("names every failure on exit 23, the file's own and the log's", async () => {
+    const run = await checkedDownload(withAlteredLine([padSlot(WALLET.address, 1)]));
+    expect(run.exitCode).toBe(23);
+    const errors = errorsOf(run.stderr);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("but checks failed: EXPORT_LINE_REJECTED, EXPORT_BEHIND_LOG.");
+    expect(errors[0]).toContain("This file is older than your newest records");
+    const said = run.stderr.filter((line) => /^\[download\] [A-Z_]+: /.test(line));
+    expect(said.map((line) => line.split(":")[0])).toEqual([
+      "[download] EXPORT_LINE_REJECTED",
+      "[download] EXPORT_BEHIND_LOG",
+    ]);
+  });
+
+  it("says each log mismatch in full: behind its anchor, an anchor of another root", async () => {
+    const otherPads = [padSlot(`0x${"b7".repeat(20)}`, 1), padSlot(`0x${"b7".repeat(20)}`, 2)];
+    const behindAnchor = await checkedDownload(honest(), {
+      anchors: [{ size: SIZE + 2, root: "ab".repeat(32) }],
+    });
+    expect(behindAnchor.exitCode).toBe(23);
+    const d9 = behindAnchor.stderr.join("\n");
+    expect(d9).toContain("[download] LOG_MISMATCH: The public log at");
+    expect(d9).toContain("the log served is behind its own anchor");
+    expect(d9).toContain("check this computer's clock");
+    expect(d9).toContain("Run the check again later, or name another Solana RPC with --solana-rpc");
+    expect(d9).not.toContain("Check the address given to --log");
+
+    const grown = checkableLog(text, slotsOf(text).slots, { above: otherPads });
+    const anchorRoot = await checkedDownload(grown, {
+      anchors: [{ size: SIZE + 2, root: "ab".repeat(32) }],
+    });
+    expect(anchorRoot.exitCode).toBe(23);
+    const d5 = anchorRoot.stderr.join("\n");
+    expect(d5).toContain("does not agree with its own anchor on Solana");
+    expect(d5).toContain("the root its key anchored on Solana at that size");
+    expect(d5).not.toContain("does not match this file's checkpoint");
+    expect(d5).toContain("--offline leaves the log and the anchor unchecked.");
+    expect(d5).not.toContain("Check the address given to --log");
+    for (const said of [d9, d5]) {
+      expect(said).not.toContain("is not the log this file was cut from");
+    }
+  });
+
+  it("says the first of each failure and how many more there are", async () => {
+    const { slots, exports } = slotsOf(text);
+    const project = exports.find((line) => line.class === "project");
+    const altered = [1, 2, 3].map((n) => ({ ...project, body: `${project.body}${" ".repeat(n)}` }));
+    const log = checkableLog(text, slots, { exports: [...exports, ...altered] });
+    const run = await checkedDownload(log);
+    expect(run.exitCode).toBe(23);
+    const said = run.stderr.filter((line) => line.startsWith("[download] EXPORT_LINE_REJECTED"));
+    expect(said).toHaveLength(2);
+    expect(said[1]).toBe("[download] EXPORT_LINE_REJECTED: 2 more like it");
+  });
+
+  it("says once, with the anchor's RPC, what the check showed with the anchor read", async () => {
+    const log = honest();
+    const root = slotsOf(log.text).header.checkpoint.split("\n")[2];
+    const anchors = [{ size: SIZE, root: Buffer.from(root, "base64").toString("hex") }];
+    const run = await checkedDownload(log, { anchors });
+    expect(run.exitCode).toBe(0);
+    const said = run.stderr.filter((line) => line.includes("public log at"));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toContain(
+      `The newest anchor of any size that the Solana RPC at ${new URL(RPC).origin} listed`,
+    );
+  });
+
+  it("asks the RPC before the log, and with --offline asks neither", async () => {
+    const { sent } = await checkedDownload(honest());
+    expect(sent[0]?.startsWith(DEFAULT_API)).toBe(true);
+    const firstLog = sent.findIndex((url) => url.startsWith(MIRROR));
+    expect(sent.findIndex((url) => url.startsWith(RPC))).toBeGreaterThan(0);
+    expect(sent.findIndex((url) => url.startsWith(RPC))).toBeLessThan(firstLog);
+
+    const offline = await checkedDownload(behind(), { offline: true });
+    expect(offline.exitCode).toBe(0);
+    expect(offline.sent).toHaveLength(1);
+    expect(offline.stderr.join("\n")).toContain("--offline");
   });
 });

@@ -10,14 +10,38 @@ import { createHash, createPublicKey, verify } from "node:crypto";
 const ORIGIN = "stasho.xyz/records-log";
 
 /**
- * The registry keys Stasho has used, retired ones too, in lower case: a log's genesis names the
- * key current when it began, forever. A copy of `scripts/image/registry-keys.json`, held equal to
- * every address it lists by the backend's `recovery-log-proof.test.ts`.
+ * A registry key and its dates, in unix seconds: valid from `from`, and until `to` when the key
+ * is retired, its end `planned` or `compromised` (`to` and `reason` null while it is open).
  */
-export const REGISTRY_ADDRESSES: readonly string[] = [
-  "0x96831daada3e72ea38bdae1a977081f10623b9ef",
-  "0x93e7131faf700ca16efb261a9668d99a9c5e8125",
+export type RegistryKey = {
+  address: string;
+  from: number;
+  to: number | null;
+  reason: "planned" | "compromised" | null;
+};
+
+/**
+ * The registry keys Stasho has used, retired ones too, in lower case: a log's genesis names the
+ * key current when it began, forever. A copy of the keys of `scripts/image/registry-keys.json`,
+ * held equal to it by the backend's `recovery-log-proof.test.ts`.
+ */
+export const REGISTRY_KEYS: readonly RegistryKey[] = [
+  {
+    address: "0x96831daada3e72ea38bdae1a977081f10623b9ef",
+    from: 1783600353,
+    to: 1785418967,
+    reason: "planned",
+  },
+  {
+    address: "0x93e7131faf700ca16efb261a9668d99a9c5e8125",
+    from: 1785860507,
+    to: null,
+    reason: null,
+  },
 ];
+
+/** The addresses of `REGISTRY_KEYS`. */
+export const REGISTRY_ADDRESSES: readonly string[] = REGISTRY_KEYS.map((key) => key.address);
 
 const HEX_64 = /^[0-9a-f]{64}$/;
 /** A safe-integer size has at most 53 levels; anything longer is refused before hashing. */
@@ -29,7 +53,8 @@ function sha256(...parts: Uint8Array[]): Buffer {
   return hash.digest();
 }
 
-function nodeHash(left: string, right: string): string {
+/** The RFC 6962 node hash SHA-256(0x01 ‖ left ‖ right), of two lowercase hex hashes. */
+export function nodeHash(left: string, right: string): string {
   const prefix = Uint8Array.of(0x01);
   return sha256(prefix, Buffer.from(left, "hex"), Buffer.from(right, "hex")).toString("hex");
 }

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { Wallet } from "ethers";
 import { expect, it } from "vitest";
 import { ExportReadError } from "../src/export-source.js";
-import { REGISTRY_ADDRESSES } from "../src/log-proof.js";
+import { REGISTRY_KEYS, type RegistryKey } from "../src/log-proof.js";
 import { isOwnerExport, parseOwnerExport, readOwnerExport } from "../src/owner-export.js";
 import { verifyOwnerExport } from "../src/owner-export-verify.js";
 import { FAILURE_CODES } from "../src/run.js";
@@ -22,7 +22,9 @@ const STRANGER = new Wallet(`0x${"c6".repeat(32)}`).address;
 type Line = any;
 type Verified = ReturnType<typeof verifyOwnerExport>;
 
-function verify(text: string, owner = ALICE, registry: readonly string[] = [REGISTRY]): Verified {
+const TRUSTED: readonly RegistryKey[] = [{ address: REGISTRY, from: 0, to: null, reason: null }];
+
+function verify(text: string, owner = ALICE, registry = TRUSTED): Verified {
   return verifyOwnerExport(parseOwnerExport(Buffer.from(text, "utf8")), owner, registry);
 }
 
@@ -203,7 +205,7 @@ it("reports lines after the end line as EXPORT_TRUNCATED", () => {
 });
 
 it("trusts only the registry keys it is given", () => {
-  const result = verify(whole, ALICE, REGISTRY_ADDRESSES);
+  const result = verify(whole, ALICE, REGISTRY_KEYS);
   expect(failures(result)).toEqual(expect.arrayContaining(["LOG_KEYS_UNTRUSTED"]));
   expect(result.checkpoint).toBeNull();
 });
