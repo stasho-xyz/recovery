@@ -23,6 +23,8 @@ const REPLAYED: ReadonlySet<string> = new Set([
   "deployment",
   "deployment-amend",
 ]);
+/** Of the classes the replay does not read, those only the owner's own wallet may sign. */
+const OWNER_SIGNED: ReadonlySet<string> = new Set(["export-reminder"]);
 const DEPLOYMENT_CLASSES: ReadonlySet<string> = new Set(["deployment", "deployment-amend"]);
 
 /** What the run adds to its output for an owner's export. */
@@ -115,6 +117,20 @@ function refuseUnasked(fetched: OrchestrateResult, all: readonly AlephMessage[])
     warnings: [...fetched.warnings, ...refused],
     untrustedMessages: fetched.untrustedMessages + refused.length,
   };
+}
+
+/** The records of an `OWNER_SIGNED` class that another key than the wallet's signed, refused. */
+function refuseNotOwners(placed: readonly Placed[], address: string): RecoveryWarning[] {
+  const wallet = address.toLowerCase();
+  const refused = placed.filter(
+    ({ record, message }) =>
+      OWNER_SIGNED.has(record.class) && message.sender.toLowerCase() !== wallet,
+  );
+  return refused.map(({ record, message: { item_hash, sender } }) => ({
+    code: "UNTRUSTED_MESSAGE",
+    detail: `${item_hash}: sender ${sender} is not the wallet, which alone signs ${record.class}`,
+    messageHash: item_hash,
+  }));
 }
 
 /** `holder` with its named attachment put back as `encrypted`, when the file holds its bytes. */
@@ -316,6 +332,7 @@ export async function ownerExportGathered(
   const replayed = placed.filter((p) => REPLAYED.has(p.record.class)).map((p) => p.message);
   const asked = await orchestrate({ fetcher: fileFetcher(replayed) }, args.address);
   const fetched = refuseUnasked(asked, replayed);
+  const notOwners = refuseNotOwners(placed, args.address);
   const byHash = new Map(placed.map((p) => [p.message.item_hash, p.record]));
   const erasedHalves = new Set(
     placed.filter((p) => p.record.erased === "attachment").map((p) => p.message.item_hash),
@@ -330,13 +347,19 @@ export async function ownerExportGathered(
     if (pos !== undefined) logPos.set(message.item_hash, pos);
   }
   return {
-    fetched: { ...fetched, aggregates, posts },
+    fetched: {
+      ...fetched,
+      aggregates,
+      posts,
+      warnings: [...fetched.warnings, ...notOwners],
+      untrustedMessages: fetched.untrustedMessages + notOwners.length,
+    },
     stores: FROM_RECORD,
     exportWarnings: [...verified.warnings, ...settled.warnings],
     storeWarnings: [],
     ownerExport: {
       erased: settled.erased,
-      otherClassRecords: placed.length - replayed.length,
+      otherClassRecords: placed.length - replayed.length - notOwners.length,
       mark: marker(verified, logPos, [...aggregates, ...posts]),
     },
   };

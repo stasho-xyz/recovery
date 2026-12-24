@@ -105,7 +105,10 @@ const POST_CLASSES: ReadonlyMap<string, string> = new Map([
   ["amend", "deployment-amend"],
   ["stasho-agent-key-event", "agent-key-event"],
   ["stasho-vm-record", "vm"],
+  ["stasho-export-reminder", "export-reminder"],
 ]);
+/** The classes that began after the log did: no record of one is from before genesis. */
+const LOG_ONLY_CLASSES: ReadonlySet<string> = new Set(["export-reminder"]);
 
 /** The message content `bindContent` reads from `body`, when `body` hashes to `itemHash`. */
 type Bound = AlephMessage["content"];
@@ -221,9 +224,19 @@ function placedElsewhere(hash: string, elsewhere: Elsewhere): string | null {
   return `the record is in the log at entry ${loggedAt}: its copy before genesis is not read`;
 }
 
+/** Check 6 for one record from before genesis: its bound content, or why it is refused. */
+function checkExportLine(line: ExportLine, owner: string, elsewhere: Elsewhere): Bound | string {
+  if (LOG_ONLY_CLASSES.has(line.class)) {
+    return `no ${line.class} record is from before the log started`;
+  }
+  const placed = placedElsewhere(line.envelope.item_hash, elsewhere);
+  return placed ?? checkRecord(line.envelope, line.body, owner, line.class);
+}
+
 /**
  * The records from before genesis, each checked (check 6). One erased by its hash, or also in
- * the log, is refused: a record has one place in the file's order, and the log's decides.
+ * the log, is refused: a record has one place in the file's order, and the log's decides. So is
+ * one of a class that began after the log did.
  */
 function exportRecords(
   lines: readonly ExportLine[],
@@ -234,8 +247,7 @@ function exportRecords(
   const records: VerifiedRecord[] = [];
   for (const line of lines) {
     const hash = line.envelope.item_hash;
-    const checked =
-      placedElsewhere(hash, elsewhere) ?? checkRecord(line.envelope, line.body, owner, line.class);
+    const checked = checkExportLine(line, owner, elsewhere);
     if (typeof checked === "string") {
       warn("EXPORT_LINE_REJECTED", `line ${line.line}: ${checked}`, hash);
       continue;

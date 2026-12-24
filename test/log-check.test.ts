@@ -317,6 +317,16 @@ describe("checkAgainstLog", () => {
     expect(result.result).toBe("checked");
   });
 
+  it("reads a log that holds reminder choices, the owner's and another wallet's", async () => {
+    const choice = (owner: string, i: number, kind: Slot["kind"]): Slot => {
+      const slot = padSlot(owner, i);
+      return { ...slot, kind, entry: { ...slot.entry, class: "export-reminder" } };
+    };
+    const extra = [choice(OWNER, 1000, "entry"), choice(OTHER, 1001, "log")];
+    const { result } = await check(forge({ extra }));
+    expect(result).toMatchObject({ result: "checked", size: 315, lastEntry: 313 });
+  });
+
   it("refuses a start state whose hash is not the one genesis commits to", async () => {
     const start = startState({ ...DEPLOYMENTS, ["ff".repeat(32)]: OTHER });
     const warnings = failed((await check(forge(), { start })).result);

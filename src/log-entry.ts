@@ -42,6 +42,7 @@ const RECORD_CLASSES = [
   "deployment-amend",
   "agent-key-event",
   "vm",
+  "export-reminder",
   "terms",
   "case",
   "trial",

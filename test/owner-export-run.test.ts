@@ -871,3 +871,51 @@ it("says the check was not made when the file's own checkpoint is not trusted", 
   expect(unchecked[0]?.detail).toContain("checkpoint");
   expect(noticeOf(output)).toContain(TODAYS_LIMIT);
 });
+
+/** The owner's choice about the reminder to download an export, signed by `signer`. */
+function reminder(choice: "on" | "off", time: number, signer: Wallet = ALICE_WALLET): Slot {
+  const fields = { time, type: "stasho-export-reminder", content: { choice } };
+  return recordSlot(signer, "POST", "export-reminder", fields);
+}
+
+it.each([
+  ["as signed", ALICE],
+  ["in lower case", ALICE.toLowerCase()],
+])("reads the owner's reminder choices whole, counted, the address %s", async (_, address) => {
+  const plain = await recoverFrom(whole, address);
+  const choices = [reminder("off", LOG_TIME + 60), reminder("on", LOG_TIME + 61)];
+  const { exitCode, output } = await recoverFrom(withSlots((s) => [...s, ...choices]), address);
+  expect(exitCode).toBe(0);
+  expect(output.complete).toBe(true);
+  expect(output.stats).toEqual({ ...plain.output.stats, otherClassRecords: 4 });
+  expect(output.projects).toEqual(plain.output.projects);
+  expect(output.deletedProjects).toEqual(plain.output.deletedProjects);
+});
+
+it.each([
+  ["a key the owner authorized", DELEGATE],
+  ["a stranger", STRANGER],
+])("refuses a reminder choice signed by %s: only the owner's wallet may", async (_, signer) => {
+  const refused = reminder("off", LOG_TIME + 60, signer);
+  const { exitCode, output } = await recoverFrom(
+    withSlots((s) => [...s, refused, reminder("on", LOG_TIME + 61)]),
+  );
+  expect(exitCode).toBe(3);
+  expect(output.complete).toBe(false);
+  const untrusted = output.warnings.filter((w) => w.code === "UNTRUSTED_MESSAGE");
+  expect(untrusted.map((w) => w.messageHash)).toEqual([hashOf(refused)]);
+  expect(output.stats).toMatchObject({ untrustedMessages: 1, otherClassRecords: 3 });
+});
+
+it("refuses a reminder choice placed before the log started, whoever signed it", async () => {
+  const early = reminder("off", 1_763_000_009);
+  const { exitCode, output } = await recoverFrom(
+    withBoth([], [asExportLine(early, "export-reminder")]),
+  );
+  expect(exitCode).toBe(3);
+  expect(output.complete).toBe(false);
+  expect(rejectedNaming(output, early).map((w) => w.detail)).toEqual([
+    expect.stringContaining("no export-reminder record is from before the log started"),
+  ]);
+  expect(output.stats.otherClassRecords).toBe(2);
+});

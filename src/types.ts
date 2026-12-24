@@ -207,7 +207,7 @@ export interface RecoveryStats {
   warnings: number;
   /**
    * Owner's export only: records of classes the rebuild does not read (`agent-key-event`,
-   * `vm`), counted and otherwise left out.
+   * `vm`, `export-reminder`), counted and otherwise left out.
    */
   otherClassRecords?: number;
 }
